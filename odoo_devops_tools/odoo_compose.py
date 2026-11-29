@@ -187,6 +187,7 @@ _INI_SET_SUPPORTED_OPTIONS = {
     },
 }
 _INI_SET_ADDON_SUPPORTED_OPTIONS = {
+    "subdirectory",
     "repo",
     "branch",
     "commit",
@@ -266,6 +267,7 @@ class AddonSpec:
     commit: Optional[str] = None
     path: Optional[str] = None
     shallow: bool = True
+    subdirectory: str = "."
 
     @property
     def is_local(self) -> bool:
@@ -1559,6 +1561,23 @@ def _parse_odoo_spec(cp: configparser.ConfigParser, odoo_version: str) -> OdooSp
     return odoo
 
 
+def _parse_addon_subdirectory(cp: configparser.ConfigParser, section: str) -> str:
+    value = cp.get(section, "subdirectory", fallback=".").strip() or "."
+    path = PurePosixPath(value)
+    # Reject host-specific separators, drive paths and traversal on every platform.
+    if (
+        path.is_absolute()
+        or ".." in path.parts
+        or any(part.endswith((".", " ")) for part in path.parts)
+        or re.search(r'[\\:<>"|?*\x00-\x1f]', value)
+    ):
+        raise Exception(
+            f"Invalid option 'subdirectory' in section [{section}]: "
+            "expected a relative directory inside the addon source, using '/' separators."
+        )
+    return path.as_posix()
+
+
 def _parse_addon_specs(cp: configparser.ConfigParser) -> dict[str, AddonSpec]:
     # Addons are optional. If there are no [addons.<name>] sections, keep addons empty.
     addons: dict[str, AddonSpec] = {}
@@ -1578,6 +1597,8 @@ def _parse_addon_specs(cp: configparser.ConfigParser) -> dict[str, AddonSpec]:
             has_branch = cp.has_option(sec, "branch")
             has_commit = cp.has_option(sec, "commit")
             has_shallow = cp.has_option(sec, "shallow")
+            if cp.has_option(sec, "subdirectory") and (has_path or not has_repo):
+                raise Exception(f"[{sec}]: 'subdirectory' can only be used with 'repo'.")
 
             path_value = cp.get(sec, "path", fallback="").strip() if has_path else ""
             if has_path:
@@ -1589,7 +1610,7 @@ def _parse_addon_specs(cp: configparser.ConfigParser) -> dict[str, AddonSpec]:
                     raise Exception(
                         f"Invalid addon source in section [{sec}]: "
                         "use either 'path' only for a local addon, or 'repo' + 'branch' "
-                        "(+ optional 'commit' and 'shallow') for a git addon."
+                        "(+ optional 'commit', 'shallow' and 'subdirectory') for a git addon."
                     )
                 addons[name] = AddonSpec(path=path_value)
                 continue
@@ -1599,6 +1620,7 @@ def _parse_addon_specs(cp: configparser.ConfigParser) -> dict[str, AddonSpec]:
                 branch=_require_ini_option(cp, sec, "branch"),
                 commit=cp.get(sec, "commit", fallback="").strip() or None,
                 shallow=_get_ini_bool(cp, sec, "shallow", default=True),
+                subdirectory=_parse_addon_subdirectory(cp, sec),
             )
 
     return addons
@@ -2618,6 +2640,20 @@ def _validate_local_addon_path(layout: Layout, addon_name: str, spec: AddonSpec)
     return _validate_existing_dir(addon_path, f"Local addon path for [addons.{addon_name}]")
 
 
+def _resolve_addon_modules_path(layout: Layout, addon_name: str, spec: AddonSpec) -> Path:
+    source_root = _validate_local_addon_path(layout, addon_name, spec)
+    if spec.is_local or spec.subdirectory == ".":
+        return source_root
+
+    modules_path = source_root / spec.subdirectory
+    if not _is_path_within(modules_path, source_root):
+        raise Exception(
+            f"Unsafe subdirectory for [addons.{addon_name}]: {modules_path} "
+            f"must resolve inside {source_root}."
+        )
+    return _validate_existing_dir(modules_path, f"Addon subdirectory for [addons.{addon_name}]")
+
+
 def render_odoo_conf(cfg: dict[str, Any], layout: Layout, addon_paths: list[Path]) -> str:
     odoo_addons_candidates = [
         layout.odoo_dir / "addons",
@@ -2850,7 +2886,7 @@ def stage_docker_addons(layout: Layout, cfg: ProjectConfig, docker_context_dir: 
     staged_modules: dict[str, Path] = {}
 
     for addon_name, spec in cfg.addons.items():
-        source_root = _validate_local_addon_path(layout, addon_name, spec)
+        source_root = _resolve_addon_modules_path(layout, addon_name, spec)
         if not source_root.exists():
             raise Exception(
                 f"Addon source for [addons.{addon_name}] does not exist: {source_root}. "
@@ -3073,7 +3109,7 @@ def _render_docker_local_addon_volumes(layout: Layout, cfg: ProjectConfig) -> li
     volumes: list[str] = []
 
     for addon_name, spec in cfg.addons.items():
-        source_root = _validate_local_addon_path(layout, addon_name, spec)
+        source_root = _resolve_addon_modules_path(layout, addon_name, spec)
         if not source_root.exists():
             raise Exception(
                 f"Addon source for [addons.{addon_name}] does not exist: {source_root}. "
@@ -3779,11 +3815,13 @@ def _portable_project_ini(
     portable.set("odoo", "version", cfg.odoo.version)
     portable.set("odoo", "path", "odoo")
 
-    for addon_name in cfg.addons:
+    for addon_name, spec in cfg.addons.items():
         safe_name = _safe_bundle_addon_name(addon_name)
         section = f"addons.{safe_name}"
         portable.add_section(section)
-        portable.set(section, "path", f"odoo-addons/{safe_name}")
+        # Bundled sources become local paths; select the addon directory directly.
+        addon_path = PurePosixPath("odoo-addons") / safe_name / spec.subdirectory
+        portable.set(section, "path", addon_path.as_posix())
 
     buf = io.StringIO()
     portable.write(buf)
@@ -3847,6 +3885,7 @@ def create_workspace_bundle(
     addon_sources: dict[str, Path] = {}
     for addon_name, spec in cfg.addons.items():
         safe_name = _safe_bundle_addon_name(addon_name)
+        _resolve_addon_modules_path(layout, addon_name, spec)
         addon_sources[safe_name] = _validate_local_addon_path(layout, addon_name, spec)
 
     wheelhouse = _validate_existing_dir(layout.wheelhouse_dir, "Wheelhouse directory")
@@ -4360,6 +4399,7 @@ def _sync_odoo_source(layout: Layout, cfg: ProjectConfig, sync_odoo: bool, venv_
         odoo_req = odoo_dest / "requirements.txt"
         if not odoo_req.exists():
             raise Exception(f"Odoo requirements file not found: {odoo_req}")
+        _logger.info("Using requirements.txt for Odoo: %s", odoo_req)
         req_files.append(odoo_req)
     else:
         # If we're provisioning python but not syncing repos, use whatever is already present in the workspace.
@@ -4367,6 +4407,7 @@ def _sync_odoo_source(layout: Layout, cfg: ProjectConfig, sync_odoo: bool, venv_
             odoo_dest = _validate_local_odoo_path(layout, cfg.odoo)
             odoo_req = odoo_dest / "requirements.txt"
             if odoo_req.exists():
+                _logger.info("Using requirements.txt for Odoo: %s", odoo_req)
                 req_files.append(odoo_req)
 
     return req_files
@@ -4381,12 +4422,14 @@ def _sync_addon_sources(
 ) -> tuple[list[Path], list[Path]]:
     req_files: list[Path] = []
     addon_req_files: list[Path] = []
-    if sync_addons:
-        if not cfg.addons:
-            _logger.info("No [addons.*] sections configured; skipping addons sync.")
-        for addon_name, spec in cfg.addons.items():
-            dest = _validate_local_addon_path(layout, addon_name, spec)
+    if sync_addons and not cfg.addons:
+        _logger.info("No [addons.*] sections configured; skipping addons sync.")
+    if not (sync_addons or venv_py is not None or docker_requested):
+        return req_files, addon_req_files
 
+    for addon_name, spec in cfg.addons.items():
+        dest = _validate_local_addon_path(layout, addon_name, spec)
+        if sync_addons:
             if spec.is_local:
                 _logger.info(
                     "Using local addon path for [%s]: %s (skipping git sync)",
@@ -4403,20 +4446,13 @@ def _sync_addon_sources(
                     )
                 _sync_git_source(dest, spec)
 
-            addon_req = dest / "requirements.txt"
-            if addon_req.exists():
+        modules_path = _resolve_addon_modules_path(layout, addon_name, spec)
+        addon_req = modules_path / "requirements.txt"
+        if addon_req.exists():
+            _logger.info("Using requirements.txt for [addons.%s]: %s", addon_name, addon_req)
+            if sync_addons or venv_py is not None:
                 req_files.append(addon_req)
-                addon_req_files.append(addon_req)
-    else:
-        # If we're provisioning Python or generating Docker artifacts, use existing addon requirements (if present).
-        if (venv_py is not None or docker_requested) and cfg.addons:
-            for addon_name, spec in cfg.addons.items():
-                dest = _validate_local_addon_path(layout, addon_name, spec)
-                addon_req = dest / "requirements.txt"
-                if addon_req.exists():
-                    if venv_py is not None:
-                        req_files.append(addon_req)
-                    addon_req_files.append(addon_req)
+            addon_req_files.append(addon_req)
 
     return req_files, addon_req_files
 
@@ -4585,7 +4621,7 @@ def _generate_native_artifacts(layout: Layout, cfg: ProjectConfig, options: Setu
     # Generate config (unless disabled).
     if options.target == "venv" and not options.no_configs:
         addon_paths: list[Path] = [
-            _validate_local_addon_path(layout, addon_name, spec)
+            _resolve_addon_modules_path(layout, addon_name, spec)
             for addon_name, spec in cfg.addons.items()
         ]
         conf_text = render_odoo_conf(cfg.config, layout, addon_paths)

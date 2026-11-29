@@ -62,3 +62,24 @@ class WorkspaceTest(unittest.TestCase):
 
     def setup_ws(self, workflow="venv", *args, **kw) -> str:
         return ok(self.invoke(workflow, "setup", "--no-provisioning-log", *args, **kw))
+
+
+def write_addon_project(root, addon_options):
+    ini = root / "odoo-project.ini"
+    ini.write_text(
+        "[odoo]\nversion = 19.0\n[addons.company]\n" + addon_options,
+        encoding="utf-8",
+    )
+    return ini
+
+
+def make_nested_addons(source):
+    modules = source / "src/addons"
+    for directory in (modules / "nested_module", source / "root_module"):
+        directory.mkdir(parents=True)
+        (directory / "__manifest__.py").write_text("{'name': 'test'}", encoding="utf-8")
+    (source / "requirements.txt").write_text("root-package==1\n", encoding="utf-8")
+    (modules / "requirements.txt").write_text("nested-package==2\n", encoding="utf-8")
+    (source / "src/requirements.txt").write_text("intermediate-package==3\n", encoding="utf-8")
+    (modules / "nested_module/requirements.txt").write_text("module-package==4\n", encoding="utf-8")
+    return modules

@@ -7,7 +7,10 @@ import unittest
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
-from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok
+import pytest
+
+from odoo_devops_tools import odoo_compose as odt
+from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok, make_nested_addons, write_addon_project
 from tests.test_git import git
 
 
@@ -185,3 +188,65 @@ class IniSourceTests(WorkspaceTest):
         self.assertEqual(__import__("json").loads(state.read_text())["status"], "success")
         output = ok(self.invoke("venv", "setup", "--show-last-run"))
         self.assertIn("success", output)
+
+
+@pytest.mark.parametrize("option,expected", [("", "."), ("subdirectory = .\n", "."),
+    ("subdirectory =\n", "."), ("subdirectory = ./src/addons/\n", "src/addons")])
+def test_subdirectory_default_and_normalization(tmp_path, option, expected):
+    ini = write_addon_project(tmp_path, "repo = example.git\nbranch = main\n" + option)
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    assert cfg.addons["company"].subdirectory == expected
+
+
+@pytest.mark.parametrize("value", ["../addons", "src/../addons", "/addons", "//host/share",
+    "C:/addons", "C:addons", r"src\addons", "src/.. /addons", "src/addons."])
+def test_unsafe_subdirectory(tmp_path, value):
+    ini = write_addon_project(tmp_path, f"repo = example.git\nbranch = main\nsubdirectory = {value}\n")
+    with pytest.raises(Exception, match="Invalid option 'subdirectory'"):
+        odt.load_project_config(ini, log_resolved=False)
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_subdirectory_must_be_existing_directory(tmp_path, kind):
+    source = tmp_path / "odoo-addons/company"
+    source.mkdir(parents=True)
+    if kind == "file":
+        (source / "addons").touch()
+    ini = write_addon_project(tmp_path, "repo = example.git\nbranch = main\nsubdirectory = addons\n")
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    with pytest.raises(Exception, match="Addon subdirectory.*(does not exist|not a directory)"):
+        odt._resolve_addon_modules_path(odt.Layout.from_root(tmp_path), "company", cfg.addons["company"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows symlinks require developer-mode privileges")
+def test_subdirectory_symlink_escape(tmp_path):
+    source = tmp_path / "odoo-addons/company"
+    source.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (source / "addons").symlink_to(outside, target_is_directory=True)
+    ini = write_addon_project(tmp_path, "repo = example.git\nbranch = main\nsubdirectory = addons\n")
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    with pytest.raises(Exception, match="Unsafe subdirectory"):
+        odt._resolve_addon_modules_path(odt.Layout.from_root(tmp_path), "company", cfg.addons["company"])
+
+
+@pytest.mark.parametrize("value", ["src/addons", ".", ""])
+def test_local_path_rejects_subdirectory(tmp_path, value):
+    ini = write_addon_project(tmp_path, f"path = local\nsubdirectory = {value}\n")
+    with pytest.raises(Exception, match="'subdirectory' can only be used with 'repo'"):
+        odt.load_project_config(ini, log_resolved=False)
+
+
+def test_subdirectory_requires_repo(tmp_path):
+    ini = write_addon_project(tmp_path, "subdirectory = src/addons\n")
+    with pytest.raises(Exception, match="'subdirectory' can only be used with 'repo'"):
+        odt.load_project_config(ini, log_resolved=False)
+
+
+def test_local_path_rejects_subdirectory_override(tmp_path):
+    make_nested_addons(tmp_path / "local")
+    write_addon_project(tmp_path, "path = local/src/addons\n")
+    fails(cli("docker", "setup", "--root", tmp_path,
+              "--set", "addons.company:subdirectory=src/addons",
+              "--no-provisioning-log"), "'subdirectory' can only be used with 'repo'")

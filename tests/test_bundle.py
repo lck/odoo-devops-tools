@@ -1,5 +1,6 @@
 """Portable bundle creation, integrity checks and offline restoration."""
 
+import configparser
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,9 @@ import zipfile
 
 import pytest
 
+from odoo_devops_tools import odoo_compose as odt
+from tests.common import cli, ok, make_nested_addons, write_addon_project
+from tests.test_git import create_repo, git
 from tests.conftest import command
 from tests.integration_support import (
     cli as e2e_cli, expect_modules, pg, require, run_scenario, write_ini,
@@ -80,6 +84,46 @@ def test_portable_bundle(integration_stack):
     """Create and restore a verified portable bundle without network access."""
     command(*integration_stack, "run", "--rm", "-T", "--no-deps", "runner",
             "python3", "-m", "tests.test_bundle")
+
+
+def test_bundle_preserves_subdirectory_and_source_root(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = create_repo(workspace / "odoo-addons/company")
+    make_nested_addons(source)
+    git(source, "add", ".")
+    git(source, "commit", "-qm", "nested addons")
+    ini = write_addon_project(workspace, "repo = example.git\nbranch = main\nsubdirectory = src/addons\n")
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    layout = odt.Layout.from_root(workspace)
+    layout.odoo_dir.mkdir()
+    (layout.odoo_dir / "odoo-bin").touch()
+    layout.wheelhouse_dir.mkdir()
+    (layout.wheelhouse_dir / "all-requirements.lock.txt").touch()
+    archive = odt.create_workspace_bundle(layout=layout, cfg=cfg, ini_path=ini,
+        output_path=tmp_path / "bundle.zip", vars_overrides=None, ini_overrides=None, allow_dirty=False)
+    imported = tmp_path / "imported"
+    imported_ini, _ = odt.extract_workspace_bundle(archive, imported)
+    imported_cfg = odt.load_project_config(imported_ini, log_resolved=False)
+    spec = imported_cfg.addons["company"]
+    assert spec.path == "odoo-addons/company/src/addons"
+    assert spec.subdirectory == "."
+    assert spec.is_local
+    assert "subdirectory" not in imported_ini.read_text()
+    imported_layout = odt.Layout.from_root(imported)
+    root = imported / "odoo-addons/company"
+    assert (root / "root_module/__manifest__.py").is_file()
+    assert (root / "requirements.txt").is_file()
+    modules = odt._resolve_addon_modules_path(imported_layout, "company", spec)
+    assert modules == (root / "src/addons").resolve()
+    assert (modules / "nested_module/__manifest__.py").is_file()
+    reqs, addon_reqs = odt._sync_addon_sources(imported_layout, imported_cfg, False, Path("python"), False)
+    assert reqs == addon_reqs == [modules / "requirements.txt"]
+    assert (imported_layout.wheelhouse_dir / "all-requirements.lock.txt").is_file()
+    ok(cli("venv", "setup", "--root", imported, "--no-provisioning-log"))
+    conf = configparser.ConfigParser()
+    conf.read(imported / "odoo-configs/odoo-server.conf", encoding="utf-8")
+    assert str(modules) in conf.get("options", "addons_path").split(",")
 
 
 if __name__ == "__main__":

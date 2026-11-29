@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Support an optional `subdirectory` for Git addon repositories.
+
 ## 1.27.3 (2026-11-25)
 
 ### Refactored

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import configparser
+import logging
 from pathlib import Path
 
-from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok, run
+import pytest
+
+from odoo_devops_tools import odoo_compose as odt
+
+from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok, run, make_nested_addons, write_addon_project
 
 GIT_ENV = dict(GIT_AUTHOR_NAME="CI", GIT_AUTHOR_EMAIL="ci@example.test", GIT_COMMITTER_NAME="CI", GIT_COMMITTER_EMAIL="ci@example.test", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false")
 
@@ -150,3 +156,110 @@ class GitSourceSelection(WorkspaceTest):
         git(publisher, "push", "-q", "origin", "main")
         fails(self.invoke("docker", "setup", "--sync", "--no-provisioning-log"), "Refusing to reset local Git branch")
         self.assertEqual(git(checkout, "rev-parse", "HEAD").strip(), new_tip)
+
+
+def test_nested_addon_cli_workflows(tmp_path):
+    source = create_repo(tmp_path / "repository")
+    make_nested_addons(source)
+    git(source, "add", ".")
+    git(source, "commit", "-qm", "nested addons")
+    options = f"repo = {source.as_posix()}\nbranch = main\n"
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # Exercise --set on the actual CLI; setup must persist the option for later use.
+    ini = write_addon_project(workspace, options)
+    output = ok(cli("docker", "setup", "--root", workspace, "--sync-addons", "--create-docker-deploy",
+           "--set", "addons.company:subdirectory=src/addons", "--no-provisioning-log"))
+    root = workspace / "odoo-addons/company"
+    assert (root / "root_module/__manifest__.py").is_file()
+    assert (root / ".git").is_dir()
+    assert f"Using requirements.txt for [addons.company]: {root.resolve() / 'src/addons/requirements.txt'}" in output
+    assert "Ignoring requirements.txt" not in output
+    layout = odt.Layout.from_root(workspace)
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    assert cfg.addons["company"].subdirectory == "src/addons"
+    expected = root / "src/addons"
+    mount = odt._compose_host_path(layout, expected)
+    compose = (workspace / "compose.yaml").read_text()
+    assert f'source: "{mount}"' in compose
+    assert f'target: "{odt._DOCKER_ADDONS_CONTAINER_ROOT}/company"' in compose
+    assert f"addons_path = {odt._DOCKER_ADDONS_CONTAINER_ROOT}/company" in (
+        workspace / "docker/local/configs/odoo.conf").read_text()
+    assert (workspace / "docker/deploy/addons/nested_module/__manifest__.py").is_file()
+    assert not (workspace / "docker/deploy/addons/root_module").exists()
+    for context in ("local", "deploy"):
+        reqs = (workspace / f"docker/{context}/requirements/all-requirements.in.txt").read_text()
+        assert "nested-package==2" in reqs
+        for ignored in ("root-package", "intermediate-package", "module-package"):
+            assert ignored not in reqs
+
+    # Without syncing again, native setup must reuse the existing directory and dependencies.
+    ok(cli("venv", "setup", "--root", workspace, "--no-provisioning-log"))
+    conf = configparser.ConfigParser()
+    conf.read(workspace / "odoo-configs/odoo-server.conf", encoding="utf-8")
+    paths = conf.get("options", "addons_path").split(",")
+    assert str(expected.resolve()) in paths
+    assert str(root.resolve()) not in paths
+    reqs, addon_reqs = odt._sync_addon_sources(layout, cfg, False, Path("python"), False)
+    assert reqs == addon_reqs == [expected.resolve() / "requirements.txt"]
+
+
+def test_root_requirements_collected_only_once(tmp_path):
+    source = tmp_path / "local"
+    make_nested_addons(source)
+    ini = write_addon_project(tmp_path, "path = local\n")
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    reqs, addon_reqs = odt._sync_addon_sources(odt.Layout.from_root(tmp_path), cfg, True, None, False)
+    assert reqs == addon_reqs == [source.resolve() / "requirements.txt"]
+
+
+def test_local_path_directly_selects_addons(tmp_path):
+    source = tmp_path / "local"
+    modules = make_nested_addons(source)
+    ini = write_addon_project(tmp_path, "path = local/src/addons\n")
+    layout = odt.Layout.from_root(tmp_path)
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    assert odt._resolve_addon_modules_path(layout, "company", cfg.addons["company"]) == modules.resolve()
+    reqs, addon_reqs = odt._sync_addon_sources(layout, cfg, True, None, False)
+    assert reqs == addon_reqs == [modules.resolve() / "requirements.txt"]
+    ok(cli("docker", "setup", "--root", tmp_path, "--create-docker-deploy", "--no-provisioning-log"))
+    assert (tmp_path / "docker/deploy/addons/nested_module/__manifest__.py").is_file()
+    assert not (tmp_path / "docker/deploy/addons/root_module").exists()
+
+
+@pytest.mark.parametrize("source_type", ["repo", "repo-subdirectory", "local"])
+@pytest.mark.parametrize("selected_exists", [True, False])
+def test_only_selected_requirements_are_collected(tmp_path, caplog, monkeypatch, source_type, selected_exists):
+    source = tmp_path / "odoo-addons/company"
+    nested = make_nested_addons(source)
+    if source_type == "repo":
+        options = "repo = example.git\nbranch = main\n"
+        selected = source
+    elif source_type == "repo-subdirectory":
+        options = "repo = example.git\nbranch = main\nsubdirectory = src/addons\n"
+        selected = nested
+    else:
+        options = "path = odoo-addons/company/src/addons\n"
+        selected = nested
+    selected_req = selected / "requirements.txt"
+    if not selected_exists:
+        selected_req.unlink()
+    ini = write_addon_project(tmp_path, options)
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    layout = odt.Layout.from_root(tmp_path)
+    def unexpected_walk(*args, **kwargs):
+        pytest.fail("Addon requirements collection must not scan the source tree")
+
+    with monkeypatch.context() as patch, caplog.at_level(logging.INFO, logger=odt._logger.name):
+        patch.setattr(odt.os, "walk", unexpected_walk)
+        reqs, addon_reqs = odt._sync_addon_sources(layout, cfg, False, Path("python"), True)
+    assert reqs == addon_reqs == ([selected_req.resolve()] if selected_exists else [])
+
+    records = [record for record in caplog.records
+               if "requirements.txt" in record.getMessage()]
+    assert [record.getMessage() for record in records] == (
+        [f"Using requirements.txt for [addons.company]: {selected_req.resolve()}"]
+        if selected_exists else []
+    )
+    assert all(record.levelno == logging.INFO for record in records)

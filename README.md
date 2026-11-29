@@ -180,7 +180,7 @@ odoo-compose docker setup --sync
 odoo-compose docker up --build
 ```
 
-The repositories are cloned into `ROOT/odoo-addons/` and bind-mounted into the Odoo container. Python dependencies from their `requirements.txt` files are included when rebuilding the Docker image.
+The repositories are cloned into `ROOT/odoo-addons/` and bind-mounted into the Odoo container. Python dependencies from the selected addon directories' `requirements.txt` files are included when rebuilding the Docker image.
 
 Install the new modules:
 
@@ -386,7 +386,7 @@ Sync the addon repositories and recreate the Python environment to include their
 odoo-compose venv setup --sync --create-venv
 ```
 
-The repositories are cloned into `ROOT/odoo-addons/` and automatically added to the generated `addons_path`. Python dependencies from their `requirements.txt` files are included in the virtual environment.
+The repositories are cloned into `ROOT/odoo-addons/` and automatically added to the generated `addons_path`. Python dependencies from the selected addon directories' `requirements.txt` files are included in the virtual environment.
 
 Install the new modules:
 
@@ -439,7 +439,7 @@ This recreates the virtual environment at `ROOT/venv` using the system Python.
 
 The `[virtualenv]` section controls additional Python dependencies used when provisioning both the native virtual environment and generated Docker images.
 
-Use it to add new packages, pin specific versions, and override packages collected from Odoo or addon repository `requirements.txt` files.
+Use it to add new packages, pin specific versions, and override packages collected from Odoo or addon directory `requirements.txt` files.
 
 Use:
 
@@ -1548,32 +1548,79 @@ path = ../odoo
 
 Addon sections are optional. You can define as many as needed.
 
+- `path` — local directory containing Odoo addons. Relative paths are resolved relative to `ROOT/`.
+- `repo` — Git repository URL. Required for Git-managed addons.
+- `branch` — Git branch to check out. Required for Git-managed addons.
+- `commit` — optional Git commit. When set, the repository is pinned to that exact revision.
+- `shallow` — whether to use a shallow clone. Default: `true`. Ignored when `commit` is set.
+- `subdirectory` — optional directory containing Odoo addons, relative to the Git repository root. Default: `.` (repository root). Use `/` separators on every platform. The directory must exist when used. Absolute paths, parent traversal and paths resolving outside the repository are not allowed.
+
 Each addon must use exactly one of these source types:
 
 - local addon path: `path`
-- Git repository: `repo` + `branch` (+ optional `commit` and `shallow`)
+- Git repository: `repo` + `branch` (+ optional `commit`, `shallow` and `subdirectory`)
 
-Rules:
+Git repositories are cloned into `ROOT/odoo-addons/<name>/`, and the selected addon directory is added to the generated `addons_path`.
 
-- For a local addon, use only `path`.
-- For a Git addon, `repo` and `branch` are required.
-- `commit` is optional for a Git addon. When set, the repository is pinned to that exact revision.
-- `shallow` is optional for Git addons and defaults to `true`. It is ignored when `commit` is set.
-- Relative local paths are resolved relative to `ROOT/`.
-- Git-based addons are cloned into `ROOT/odoo-addons/<name>/`.
-- All configured addon directories are automatically appended to the generated `addons_path`.
-
-Examples:
+Example of Git-managed addons in subdirectories:
 
 ```ini
-[addons.my-custom-addons]
-path = odoo-addons/my-custom-addons
-
-[addons.oca-web]
-repo = https://github.com/OCA/web.git
+[addons.custom]
+repo = https://github.com/my-company/odoo-addons.git
 branch = ${odoo:version}
-commit = abcdef1
+subdirectory = addons
+
+[addons.3rd-party-oca-web]
+repo = https://github.com/my-company/odoo-addons.git
+branch = ${odoo:version}
+subdirectory = 3rd-party/oca-web
+
+[addons.3rd-party-muk-it]
+repo = https://github.com/my-company/odoo-addons.git
+branch = ${odoo:version}
+subdirectory = 3rd-party/muk-it
 ```
+
+Expected directory layout (relevant subdirectories only):
+
+```text
+ROOT/odoo-addons/
+├── custom/
+│   └── addons/
+│       ├── requirements.txt
+│       ├── custom_sale/
+│       │   └── __manifest__.py
+│       └── custom_stock/
+│           └── __manifest__.py
+├── 3rd-party-oca-web/
+│   └── 3rd-party/
+│       └── oca-web/
+│           ├── requirements.txt
+│           ├── web_environment_ribbon/
+│           │   └── __manifest__.py
+│           └── web_responsive/
+│               └── __manifest__.py
+└── 3rd-party-muk-it/
+    └── 3rd-party/
+        └── muk-it/
+            ├── muk_ai/
+            │   └── __manifest__.py
+            ├── muk_ai_automation/
+            │   └── __manifest__.py
+            └── muk_mcp/
+                └── __manifest__.py
+```
+
+Generated addon paths (excluding standard Odoo paths):
+
+```text
+ROOT/odoo-addons/custom/addons
+ROOT/odoo-addons/3rd-party-oca-web/3rd-party/oca-web
+ROOT/odoo-addons/3rd-party-muk-it/3rd-party/muk-it
+```
+
+The same Git repository can be configured multiple times using distinct
+addon source names, branches, and subdirectories.
 
 ### `[docker]`
 
