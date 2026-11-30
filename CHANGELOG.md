@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.27.4 (2026-11-30)
 
 ### Added
 
