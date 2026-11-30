@@ -17,6 +17,9 @@ class GeneratedCompletions(WorkspaceTest):
                 self.assertIn("docker", script)
                 self.assertIn("venv", script)
                 self.assertIn("setup", script)
+                self.assertIn("init", script)
+                self.assertIn("odoo-version", script)
+                self.assertNotIn("--name", script)
 
     @unittest.skipIf(os.name == "nt", "Bash execution is tested on Linux; Windows uses PowerShell")
     def test_bash_completion_executes(self):
@@ -31,6 +34,12 @@ class GeneratedCompletions(WorkspaceTest):
           [[ " ${COMPREPLY[*]} " == *' docker '* ]]
           COMP_WORDS=(odoo-compose se); COMP_CWORD=1; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " != *' setup '* ]]
+          COMP_WORDS=(odoo-compose venv in); COMP_CWORD=2; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' init '* ]]
+          COMP_WORDS=(odoo-compose docker init --od); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --odoo-version '* ]]
+          COMP_WORDS=(odoo-compose docker init --na); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " != *' --name '* ]]
           COMP_WORDS=(odoo-compose docker setup --cre); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --create-docker-deploy '* ]]
           [[ " ${COMPREPLY[*]} " != *' --create-venv '* ]]

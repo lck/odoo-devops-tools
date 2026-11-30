@@ -12,7 +12,7 @@ from tests.common import WorkspaceTest, cli, fails, ok, run
 class CLIContract(WorkspaceTest):
 
     def test_workflow_is_mandatory(self):
-        for command in ("setup", "up", "down", "status", "run", "update", "backup-db"):
+        for command in ("init", "setup", "up", "down", "status", "run", "update", "backup-db"):
             with self.subTest(command=command):
                 fails(cli(command), "Missing workflow")
         self.assertIn("Workflows", ok(cli("--help")))
@@ -45,3 +45,87 @@ class CLIContract(WorkspaceTest):
     def test_invalid_docker_only_options_for_venv(self):
         fails(cli("venv", "setup", "--root", self.ws, "--create-docker-deploy"))
         fails(cli("docker", "setup", "--root", self.ws, "--create-venv"))
+
+    def test_init_creates_project_template_for_both_workflows(self):
+        expected = {
+            ".gitignore", "README.md", "addons/.gitkeep", "third-party/.gitkeep",
+            "workspace/odoo-project.ini", "workspace/neutralize/.gitkeep",
+        }
+        for workflow in ("venv", "docker"):
+            with self.subTest(workflow=workflow):
+                project = self.root / f"project {workflow}"
+                ok(cli(workflow, "init", project, "--odoo-version", "18.0"))
+                self.assertEqual(expected, {p.relative_to(project).as_posix()
+                                            for p in project.rglob("*") if p.is_file()})
+                ini = (project / "workspace/odoo-project.ini").read_text(encoding="utf-8")
+                self.assertIn("version = 18.0", ini)
+                self.assertIn("path = ../addons", ini)
+                self.assertEqual("db_host = 127.0.0.1" in ini, workflow == "venv")
+                readme = (project / "README.md").read_text(encoding="utf-8")
+                self.assertTrue(readme.startswith("# Odoo Project\n"))
+                self.assertNotIn("in its README", readme)
+                self.assertIn("18.0", readme)
+                self.assertIn(f"odoo-compose {workflow} test --test-tags /my_module", readme)
+                self.assertIn("odoo-compose venv run" if workflow == "venv" else
+                              "odoo-compose docker up --build", readme)
+                if workflow == "venv":
+                    for action in ("up", "down", "status"):
+                        self.assertNotRegex(readme, rf"odoo-compose venv {action}\b")
+                self.assertFalse((project / ".git").exists())
+                # The generated INI and external addon path are usable by setup.
+                ok(cli(workflow, "setup", "--no-provisioning-log", cwd=project / "workspace"))
+
+    def test_init_current_directory_and_defaults(self):
+        ok(cli("venv", "init", cwd=self.ws))
+        self.assertTrue((self.ws / "README.md").read_text(encoding="utf-8").startswith("# Odoo Project\n"))
+        self.assertIn("version = 19.0", (self.ws / "workspace/odoo-project.ini").read_text(encoding="utf-8"))
+
+    def test_init_refuses_collisions_before_writing(self):
+        project = self.root / "existing"
+        (project / "workspace").mkdir(parents=True)
+        ini = project / "workspace/odoo-project.ini"
+        ini.write_text("existing config", encoding="utf-8")
+        fails(cli("venv", "init", project), "already exists")
+        self.assertEqual(ini.read_text(encoding="utf-8"), "existing config")
+        self.assertFalse((project / "README.md").exists())
+        self.assertFalse((project / "addons").exists())
+        ini.unlink()
+        (project / "addons").write_text("not a directory", encoding="utf-8")
+        fails(cli("docker", "init", project), "not a real directory")
+        self.assertFalse((project / "README.md").exists())
+        (project / "addons").unlink()
+        (project / "third-party").mkdir()
+        gitkeep = project / "third-party/.gitkeep"
+        gitkeep.write_text("existing placeholder", encoding="utf-8")
+        fails(cli("venv", "init", project), "already exists")
+        self.assertEqual("existing placeholder", gitkeep.read_text(encoding="utf-8"))
+        self.assertFalse((project / "README.md").exists())
+        self.assertFalse((project / "addons").exists())
+
+    def test_init_invalid_options_and_help_have_no_side_effects(self):
+        project = self.root / "missing"
+        fails(cli("venv", "init", project, "--odoo-version", "99.0"))
+        for workflow in ("venv", "docker"):
+            fails(cli(workflow, "init", project, "--name", "My ERP"), "unrecognized arguments")
+            help_text = ok(cli(workflow, "init", project, "--help"))
+            self.assertIn("--odoo-version", help_text)
+            self.assertNotIn("--name", help_text)
+        self.assertFalse(project.exists())
+
+    def test_init_preserves_unrelated_files(self):
+        original = self.ws / "LICENSE"
+        original.write_text("existing", encoding="utf-8")
+        ok(cli("docker", "init", self.ws))
+        self.assertEqual("existing", original.read_text(encoding="utf-8"))
+        fails(cli("docker", "init", self.ws), "already exists")
+
+    def test_init_rejects_symlink_destinations(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        try:
+            (self.ws / "addons").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Directory symlinks unavailable")
+        fails(cli("venv", "init", self.ws), "not a real directory")
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((self.ws / "README.md").exists())

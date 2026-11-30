@@ -646,6 +646,9 @@ Use `--root ROOT` to select a workspace outside the current directory where supp
 ### Overview
 
 <dl class="cli-reference">
+<dt><a href="#init"><code>init</code></a></dt>
+<dd><p>Create a project repository template without provisioning.</p></dd>
+
 <dt><a href="#setup"><code>setup</code></a></dt>
 <dd><p>Create or update a workspace, optionally synchronizing sources and generating artifacts.</p></dd>
 
@@ -697,6 +700,71 @@ Use `--root ROOT` to select a workspace outside the current directory where supp
 <dt><a href="#completion"><code>completion</code></a></dt>
 <dd><p>Generate terminal completion definitions.</p></dd>
 </dl>
+
+### `init`
+
+Create a project repository template, including custom and vendored addon
+directories, a workspace INI, neutralization directory, `.gitignore` and README.
+
+The project layout is the same for both workflows:
+
+```text
+my-project/
+├── addons/                  # Custom addon sources
+├── third-party/             # Vendored external addon sources
+├── workspace/
+│   ├── odoo-project.ini     # Workspace definition
+│   └── neutralize/          # Project-specific neutralization SQL scripts
+├── .gitignore
+└── README.md
+```
+
+Addons are referenced by local paths relative to `workspace/`.
+External addons can be vendored directly into `third-party/` and registered in the INI.
+
+`init` only writes the project template. It does not initialize Git, fetch
+sources, create a virtualenv, or start services.
+
+Existing directories are allowed, but initialization fails before writing if any of the generated files already exist. Existing files are never overwritten.
+
+Review the generated INI and follow the project's README to provision the workspace.
+
+**Usage**
+
+```text
+odoo-compose venv init [DIRECTORY] [--odoo-version VERSION]
+odoo-compose docker init [DIRECTORY] [--odoo-version VERSION]
+```
+
+**Arguments**
+
+<dl class="cli-reference">
+<dt><code>DIRECTORY</code></dt>
+<dd><p>Project directory (default: current directory).</p></dd>
+</dl>
+
+**Options**
+
+<dl class="cli-reference">
+<dt><code>--odoo-version</code> <i>VERSION</i></dt>
+<dd><p>Odoo version to use in the generated project definition (default: same as <code>setup</code>).</p></dd>
+</dl>
+
+**Examples**
+
+```bash
+# Docker workflow:
+odoo-compose docker init my_odoo20_project --odoo-version 20.0
+cd my_odoo20_project/workspace
+odoo-compose docker setup --sync
+odoo-compose docker up --build
+
+# Native workflow:
+odoo-compose venv init my_odoo19_project --odoo-version 19.0
+cd my_odoo19_project/workspace
+odoo-compose venv setup --sync --create-venv
+odoo-compose venv run
+```
 
 ### `setup`
 
@@ -1404,13 +1472,12 @@ The Docker example uses `docker compose stop odoo` and `docker compose up -d odo
 
 ### `completion`
 
-Generate shell-completion definitions for either CLI. See [Shell completion](#shell-completion) under Installation for activation instructions.
+Generate shell-completion definitions. See [Shell autocompletion](#shell-autocompletion) under Installation for activation instructions.
 
 **Usage**
 
 ```text
-odoo-compose docker completion {bash|zsh|fish|powershell}
-odoo-compose venv completion {bash|zsh|fish|powershell}
+odoo-compose completion {bash|zsh|fish|powershell}
 ```
 
 **Arguments**
@@ -1562,6 +1629,8 @@ Each addon must use exactly one of these source types:
 
 Git repositories are cloned into `ROOT/odoo-addons/<name>/`, and the selected addon directory is added to the generated `addons_path`.
 
+For each addon source, only the `requirements.txt` located directly in the selected addon directory is collected, if present. Its path is logged at INFO level.
+
 Example of Git-managed addons in subdirectories:
 
 ```ini
@@ -1570,15 +1639,15 @@ repo = https://github.com/my-company/odoo-addons.git
 branch = ${odoo:version}
 subdirectory = addons
 
-[addons.3rd-party-oca-web]
+[addons.third-party-oca-web]
 repo = https://github.com/my-company/odoo-addons.git
 branch = ${odoo:version}
-subdirectory = 3rd-party/oca-web
+subdirectory = third-party/oca-web
 
-[addons.3rd-party-muk-it]
+[addons.third-party-muk-it]
 repo = https://github.com/my-company/odoo-addons.git
 branch = ${odoo:version}
-subdirectory = 3rd-party/muk-it
+subdirectory = third-party/muk-it
 ```
 
 Expected directory layout (relevant subdirectories only):
@@ -1592,16 +1661,16 @@ ROOT/odoo-addons/
 │       │   └── __manifest__.py
 │       └── custom_stock/
 │           └── __manifest__.py
-├── 3rd-party-oca-web/
-│   └── 3rd-party/
+├── third-party-oca-web/
+│   └── third-party/
 │       └── oca-web/
 │           ├── requirements.txt
 │           ├── web_environment_ribbon/
 │           │   └── __manifest__.py
 │           └── web_responsive/
 │               └── __manifest__.py
-└── 3rd-party-muk-it/
-    └── 3rd-party/
+└── third-party-muk-it/
+    └── third-party/
         └── muk-it/
             ├── muk_ai/
             │   └── __manifest__.py
@@ -1615,8 +1684,8 @@ Generated addon paths (excluding standard Odoo paths):
 
 ```text
 ROOT/odoo-addons/custom/addons
-ROOT/odoo-addons/3rd-party-oca-web/3rd-party/oca-web
-ROOT/odoo-addons/3rd-party-muk-it/3rd-party/muk-it
+ROOT/odoo-addons/third-party-oca-web/third-party/oca-web
+ROOT/odoo-addons/third-party-muk-it/third-party/muk-it
 ```
 
 The same Git repository can be configured multiple times using distinct

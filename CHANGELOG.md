@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Added an `init` command to create new Odoo projects from a predefined project template.
+
 ## 1.27.4 (2026-11-30)
 
 ### Added

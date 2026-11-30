@@ -82,9 +82,10 @@ _BUNDLE_IGNORED_NAMES = {
 }
 _BUNDLE_IGNORED_SUFFIXES = {".pyc", ".pyo"}
 
-_DEFAULT_PROJECT_INI_TEMPLATE = r"""
+_DEFAULT_ODOO_VERSION = "19.0"
+_DEFAULT_PROJECT_INI_TEMPLATE = f"""
 [odoo]
-version = 19.0
+version = {_DEFAULT_ODOO_VERSION}
 """
 
 _DEFAULT_REQUIREMENTS = [
@@ -207,6 +208,7 @@ _LIFECYCLE_COMMANDS = ("up", "down", "status")
 _ODOO_COMMANDS = ("run", "shell", "update", "test")
 
 _CLI_COMMANDS = (
+    ("init", "Create a project repository template"),
     ("setup", "Create or update an Odoo workspace"),
     ("up", "Prepare and start the Odoo workspace"),
     ("down", "Stop the Odoo workspace (keep data)"),
@@ -5589,6 +5591,7 @@ def build_parser(
                       "\nGlobal commands:\n"
                       "  completion SHELL             Generate shell completion for both workflows\n"
                       "\nExamples:\n"
+                      "  odoo-compose venv init ./my-project\n"
                       "  odoo-compose docker setup ./odoo19 --sync\n"
                       "  odoo-compose venv setup ./odoo19 --sync --create-venv\n"
                       "  odoo-compose completion bash\n"
@@ -6971,7 +6974,7 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         '        --create-from-bundle|-i|--include)',
         '            mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
         '            compopt -o filenames 2>/dev/null || true; return ;;',
-        '        -e|--extra-var|-S|--set) return ;;',
+        '        -e|--extra-var|-S|--set|--odoo-version) return ;;',
         '    esac',
         '    if [[ "$cur" == --root=* ]]; then',
         '        local item',
@@ -7057,7 +7060,7 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '        --root) _files -/; return ;;',
         '        --create-bundle|--dry-run) [[ "$PREFIX" != -* ]] && _files && return ;;',
         '        --create-from-bundle|-i|--include) _files; return ;;',
-        '        -e|--extra-var|-S|--set) return ;;',
+        '        -e|--extra-var|-S|--set|--odoo-version) return ;;',
         '    esac',
         '    if [[ "$PREFIX" == -* ]]; then',
         '        compadd -- "${candidates[@]}"',
@@ -7123,7 +7126,7 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
                     extra = " -a '(__fish_complete_directories)'" if opt == '--dry-run' else " -r -a '(__fish_complete_directories)'"
                 elif kind == 'file':
                     extra = ' -F' if opt == '--create-bundle' else ' -r -F'
-                elif opt in ('--set', '-S', '--extra-var', '-e'):
+                elif opt in ('--set', '-S', '--extra-var', '-e', '--odoo-version'):
                     extra = ' -r -f'
                 else:
                     extra = ''
@@ -7173,7 +7176,7 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        $pathType = "file"',
         '    } elseif ($previous -in @("--create-from-bundle", "-i", "--include")) {',
         '        $pathType = "file"',
-        '    } elseif ($previous -in @("-S", "--set", "-e", "--extra-var")) {',
+        '    } elseif ($previous -in @("-S", "--set", "-e", "--extra-var", "--odoo-version")) {',
         '        return',
         '    } elseif ($wordToComplete.StartsWith("-")) {',
         '        $candidates = if ($optionSets.ContainsKey($action)) { $optionSets[$action] } else { $optionSets[""] }',
@@ -7243,6 +7246,7 @@ def _run_completion_cli(args: list[str]) -> int:
         workflow_prog = f"{prog} {target}"
         return {
             "": build_parser(workflow_prog, target),
+            "init": _build_init_parser(workflow_prog),
             "setup": build_parser(f"{workflow_prog} setup", target, setup_command=True),
             **{name: _build_lifecycle_parser(name, workflow_prog, target)
                for name in _LIFECYCLE_COMMANDS},
@@ -7254,6 +7258,339 @@ def _run_completion_cli(args: list[str]) -> int:
         }
     print(_generate_completion(opts.shell, prog, _CLI_COMMANDS,
                                collect('docker'), collect('venv')), end="")
+    return 0
+
+
+# -----------------------------
+# Project repository initialization
+# -----------------------------
+
+def _render_project_readme(version: str, target: str) -> str:
+    """Render the shared repository template with workflow-specific instructions."""
+    if target == "venv":
+        requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
+and the PostgreSQL server and client tools. PostgreSQL must be running
+and accessible to the configured database user."""
+        getting_started = f"""Review `workspace/odoo-project.ini`, especially the Odoo version and local
+PostgreSQL connection settings. The example uses Odoo {version} and a local
+`odoo_dev` database. The example credentials are for local development only;
+never commit real secrets.
+
+Run the following commands from the repository root:
+
+```bash
+cd workspace
+odoo-compose venv setup --sync --create-venv
+odoo-compose venv run
+```
+
+Open <http://localhost:8069> and initialize or restore the development database
+as needed. This example uses the native Venv workflow. Run all subsequent
+`odoo-compose` commands from the `workspace/` directory. Odoo runs in the
+foreground; press `Ctrl+C` to stop it."""
+        daily = """Run these commands from `workspace/`.
+
+Synchronize Git sources and recreate the virtualenv:
+
+```bash
+odoo-compose venv setup --sync --create-venv
+```
+
+Start Odoo in the foreground:
+
+```bash
+odoo-compose venv run
+```
+
+Press `Ctrl+C` in the running terminal to stop Odoo. To restart it, stop it
+and run the same command again."""
+        dependency_update = ("After changing Python dependencies or adding addon sources, stop Odoo and\n"
+                             "run `odoo-compose venv setup --sync --create-venv` again.")
+        restore = """Stop Odoo with `Ctrl+C` in its running terminal before restoring its database
+and filestore:
+
+```bash
+odoo-compose venv restore-db ./odoo-backups/backup.dump
+odoo-compose venv restore-filestore ./odoo-backups/filestore.tar.gz
+odoo-compose venv neutralize
+odoo-compose venv run
+```"""
+        stop_note = "Stop Odoo before recreating the virtualenv or restoring its database or filestore."
+    else:
+        requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
+and Docker with the Compose plugin. Docker must be running and accessible.
+PostgreSQL is provided by the generated Compose environment."""
+        getting_started = f"""Review `workspace/odoo-project.ini`, especially the Odoo version ({version}).
+Run the following commands from the repository root:
+
+```bash
+cd workspace
+odoo-compose docker setup --sync
+odoo-compose docker up --build
+```
+
+Open <http://localhost:8069> and initialize or restore the development database
+as needed. Run all subsequent `odoo-compose` commands from `workspace/`.
+The Docker workflow starts Odoo and PostgreSQL through Compose."""
+        daily = """Run these commands from `workspace/`.
+
+Synchronize Git sources and rebuild the Docker environment:
+
+```bash
+odoo-compose docker setup --sync
+odoo-compose docker up --build
+```
+
+Start the workspace:
+
+```bash
+odoo-compose docker up
+```
+
+Stop the workspace (preserving data):
+
+```bash
+odoo-compose docker down
+```"""
+        dependency_update = ("After changing Python dependencies or adding addon sources, run\n"
+                             "`odoo-compose docker setup --sync` and `odoo-compose docker up --build`.")
+        restore = """Stop only the Odoo service before restoring its database and filestore.
+Keep PostgreSQL running for the restore operations:
+
+```bash
+docker compose stop odoo
+odoo-compose docker restore-db ./odoo-backups/backup.dump
+odoo-compose docker restore-filestore ./odoo-backups/filestore.tar.gz
+odoo-compose docker neutralize
+docker compose up -d odoo
+```"""
+        stop_note = "Stop the Odoo service before restoring its database or filestore."
+
+    return f"""# Odoo Project
+
+An Odoo project with versioned custom and vendored third-party addons and a
+locally generated workspace managed by [odoo-devops-tools](https://github.com/lck/odoo-devops-tools).
+
+## Layout
+
+```text
+addons/                     # Custom addon sources
+third-party/                # Vendored external addon sources
+workspace/
+    odoo-project.ini        # Workspace definition
+    neutralize/             # Project-specific neutralization SQL scripts
+.gitignore
+README.md
+```
+
+Git tracks the source code, project configuration and neutralization scripts.
+Generated workspace files are ignored. The `.gitkeep` files keep empty
+source and script directories in Git; they can be removed once those
+directories contain tracked files.
+
+## Getting started
+
+{requirements}
+
+```bash
+uv tool install -U odoo-devops-tools
+```
+
+{getting_started}
+
+When Odoo is synchronized from Git, the core source is fetched by
+`odoo-devops-tools`. To keep Git sources under your control, configure
+`[odoo].repo` to use your own mirror (or `[odoo].path` for an existing local
+Odoo source). Pin a commit for reproducible source revisions. Docker uses
+its configured base image by default; set `[docker].odoo_source = workspace`
+if you want to run the workspace Odoo source.
+
+The repository layout supports both workflows. When switching to Venv,
+configure the native PostgreSQL connection in `workspace/odoo-project.ini`.
+
+## Daily development
+
+{daily}
+
+Open the Odoo shell:
+
+```bash
+odoo-compose {target} shell
+```
+
+Update installed modules:
+
+```bash
+odoo-compose {target} update
+```
+
+Run tests for a module:
+
+```bash
+odoo-compose {target} test --test-tags /my_module
+```
+
+Back up the database and filestore:
+
+```bash
+odoo-compose {target} backup-db
+odoo-compose {target} backup-filestore
+```
+
+Neutralize the development database:
+
+```bash
+odoo-compose {target} neutralize
+```
+
+Use `odoo-compose {target} --help` to list all available commands and
+`odoo-compose {target} COMMAND --help` for command-specific options.
+{stop_note}
+
+## Addons and dependencies
+
+Place custom modules in `addons/`. Import external addon sources into
+`third-party/` and keep them in this repository as ordinary tracked files,
+not submodules. Record their upstream repositories and revisions.
+
+Register each external source in `workspace/odoo-project.ini`, for example:
+
+```ini
+[addons.oca-web]
+path = ../third-party/oca-web
+```
+
+Paths are relative to `workspace/` and must point directly to the directory
+containing the Odoo addons. For each configured source, an optional
+`requirements.txt` belongs directly in that directory:
+
+```text
+addons/
+    requirements.txt        # Optional
+    my_module/
+        __manifest__.py
+third-party/
+    oca-web/
+        requirements.txt    # Optional
+        web_responsive/
+            __manifest__.py
+```
+
+{dependency_update}
+
+## Restore a development database
+
+{restore}
+
+Replace the example filenames with your backups. Use `--force` only when
+intentionally replacing an existing database or filestore.
+
+## Database neutralization
+
+Place project-specific `.sql` scripts in `workspace/neutralize/`, with
+ordered filenames such as `01-project-settings.sql`. The directory starts
+empty; no project-specific SQL is executed by default. The CLI still runs
+its standard Odoo neutralization when requested.
+
+Use `odoo-compose {target} neutralize --dry-run` to preview custom SQL before applying it.
+Only neutralize a development or test database, never the production database.
+
+## Workspace data
+
+The generated environment is not tracked by Git. Back up the database,
+filestore and any needed local artifacts before deleting or recreating a
+workspace. A PostgreSQL database may live outside the workspace directory.
+"""
+
+
+def _create_project_template(root: Path, version: str, target: str) -> None:
+    """Create only project source/configuration files; never provision or overwrite."""
+    ini = f"""[odoo]
+version = {version}
+# Optional: use your own Git mirror and pin an exact commit.
+# repo = https://git.example.com/company/odoo.git
+# commit = <commit-sha>
+
+[addons.custom]
+path = ../addons
+
+# Enable one section for each vendored addon source you add.
+# [addons.oca-web]
+# path = ../third-party/oca-web
+"""
+    if target == "venv":
+        ini += """
+[config]
+# Local development database settings. Adjust to your PostgreSQL server.
+db_host = 127.0.0.1
+db_port = 5432
+db_name = odoo_dev
+db_user = odoo
+db_password = odoo
+"""
+
+    files = {
+        ".gitignore": """# Generated workspace files; keep the project definition and neutralization scripts.
+/workspace/*
+!/workspace/odoo-project.ini
+!/workspace/neutralize/
+
+# Python bytecode generated during development.
+__pycache__/
+*.pyc
+""",
+        "README.md": _render_project_readme(version, target),
+        "addons/.gitkeep": "",
+        "third-party/.gitkeep": "",
+        "workspace/" + _DEFAULT_PROJECT_INI_NAME: ini,
+        "workspace/neutralize/.gitkeep": "",
+    }
+
+    # Preflight all destination paths before creating anything. Existing real
+    # directories are fine, but a symlink or file at a directory path is not.
+    directories = (root, root / "addons", root / "third-party", root / "workspace",
+                   root / "workspace/neutralize")
+    for directory in directories:
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise FileExistsError(f"Project directory path is not a real directory: {directory}")
+    for relative in files:
+        path = root / relative
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Project file already exists: {path}")
+
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
+    for relative, content in files.items():
+        path = root / relative
+        # Exclusive creation also protects against a file appearing after preflight.
+        with path.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(content)
+        _logger.info("Created %s", path)
+
+
+def _build_init_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} init",
+        description="Create a project repository template without provisioning the workspace.",
+    )
+    parser.add_argument("directory", nargs="?", default=".", metavar="DIRECTORY",
+                        help="Project directory (default: current directory).")
+    parser.add_argument("--odoo-version", default=_DEFAULT_ODOO_VERSION,
+                        choices=[f"{major}.0" for major in sorted(_ODOO_VENV_SETTINGS)],
+                        metavar="VERSION", help=f"Odoo version (default: {_DEFAULT_ODOO_VERSION}).")
+    return parser
+
+
+def _run_init_cli(target: str, args: list[str], prog: str) -> int:
+    parser = _build_init_parser(prog)
+    opts = parser.parse_args(args)
+    try:
+        root = Path(opts.directory).expanduser().absolute()
+        _create_project_template(root, opts.odoo_version, target)
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
+    _logger.info("Project initialized in %s; run setup from %s to provision the workspace.",
+                 root, root / "workspace")
     return 0
 
 
@@ -7737,6 +8074,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     if (argv[:1] and argv[0] in _CLI_COMMANDS_NAMES
             and not any(flag in argv[1:] for flag in ("--help", "-h", "--version"))):
         _logger.info("Workflow: %s (explicit)", target)
+    if argv[:1] == ["init"]:
+        raise SystemExit(_run_init_cli(target, argv[1:], prog))
     if argv[:1] and argv[0] in _LIFECYCLE_COMMANDS:
         raise SystemExit(_run_lifecycle_cli(target, argv[0], argv[1:], prog))
     if argv[:1] and argv[0] in _ODOO_COMMANDS:
