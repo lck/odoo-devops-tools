@@ -18,7 +18,13 @@ class GeneratedCompletions(WorkspaceTest):
                 self.assertIn("venv", script)
                 self.assertIn("setup", script)
                 self.assertIn("init", script)
-                self.assertIn("odoo-version", script)
+                if shell == "fish":
+                    self.assertIn("action init' -l set -r -f", script)
+                    self.assertIn("action init' -l extra-var -r -f", script)
+                else:
+                    self.assertIn("--set", script)
+                    self.assertIn("--extra-var", script)
+                self.assertNotIn("odoo-version", script)
                 self.assertNotIn("--name", script)
 
     @unittest.skipIf(os.name == "nt", "Bash execution is tested on Linux; Windows uses PowerShell")
@@ -37,7 +43,11 @@ class GeneratedCompletions(WorkspaceTest):
           COMP_WORDS=(odoo-compose venv in); COMP_CWORD=2; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' init '* ]]
           COMP_WORDS=(odoo-compose docker init --od); COMP_CWORD=3; _odoo_compose_completion
-          [[ " ${COMPREPLY[*]} " == *' --odoo-version '* ]]
+          [[ " ${COMPREPLY[*]} " != *' --odoo-version '* ]]
+          COMP_WORDS=(odoo-compose docker init --se); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --set '* ]]
+          COMP_WORDS=(odoo-compose venv init --ex); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --extra-var '* ]]
           COMP_WORDS=(odoo-compose docker init --na); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " != *' --name '* ]]
           COMP_WORDS=(odoo-compose docker setup --cre); COMP_CWORD=3; _odoo_compose_completion

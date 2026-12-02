@@ -744,13 +744,15 @@ sources, create a virtualenv, or start services.
 
 Existing directories are allowed, but initialization fails before writing if any of the generated files already exist. Existing files are never overwritten.
 
+Use `--set` and `--extra-var` to customize the generated base INI. Keep real credentials in the ignored local INI instead.
+
 Review the generated base INI and follow the project's README to provision the workspace. See [Recommended project layout](#recommended-project-layout) for the configuration convention.
 
 **Usage**
 
 ```text
-odoo-compose venv init [DIRECTORY] [--odoo-version VERSION]
-odoo-compose docker init [DIRECTORY] [--odoo-version VERSION]
+odoo-compose venv init [DIRECTORY] [OPTIONS]
+odoo-compose docker init [DIRECTORY] [OPTIONS]
 ```
 
 **Arguments**
@@ -763,21 +765,24 @@ odoo-compose docker init [DIRECTORY] [--odoo-version VERSION]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--odoo-version</code> <i>VERSION</i></dt>
-<dd><p>Odoo version to use in the generated project definition (default: same as <code>setup</code>).</p></dd>
+<dt><code>-e</code>, <code>--extra-var</code> <i>KEY=VALUE</i></dt>
+<dd><p>Override or inject a <code>[vars]</code> value in the generated base INI; repeatable.</p></dd>
+
+<dt><code>-S</code>, <code>--set</code> <i>SECTION:KEY=VALUE</i></dt>
+<dd><p>Override or create supported settings in the generated base INI; repeatable. Uses the same options as <code>setup</code>.</p></dd>
 </dl>
 
 **Examples**
 
 ```bash
 # Docker workflow:
-odoo-compose docker init my_odoo20_project --odoo-version 20.0
+odoo-compose docker init my_odoo20_project --set odoo:version=20.0
 cd my_odoo20_project/workspace
 odoo-compose docker setup odoo-project-base.ini --sync
 odoo-compose docker up --build
 
 # Native workflow (from the original directory):
-odoo-compose venv init my_odoo19_project --odoo-version 19.0
+odoo-compose venv init my_odoo19_project --set odoo:version=19.0
 cd my_odoo19_project/workspace
 odoo-compose venv setup odoo-project-base.ini --sync --create-venv
 odoo-compose venv run

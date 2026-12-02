@@ -5568,6 +5568,34 @@ def _prepare_included_project_ini(
         return output_path
 
 
+def _add_ini_override_options(parser: argparse.ArgumentParser, target: Optional[str]) -> None:
+    parser.add_argument(
+        "-e",
+        "--extra-var",
+        dest="extra_vars",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help=(
+            "Override or inject a variable in the optional [vars] INI section. "
+            "Can be passed multiple times. Example: -e odoo_version=19.0"
+        ),
+    )
+
+    parser.add_argument(
+        "-S",
+        "--set",
+        dest="ini_overrides",
+        action="append",
+        default=[],
+        metavar="SECTION:KEY=VALUE",
+        help=(
+            "Set or override a supported INI option. Missing supported sections/options are created. "
+            f"Can be passed multiple times. Example: --set {'docker:odoo_source=workspace' if target == 'docker' else 'odoo:version=19.0'}"
+        ),
+    )
+
+
 def build_parser(
         prog: str = "odoo-compose",
         target: Optional[str] = None,
@@ -5646,31 +5674,7 @@ Examples:
         ),
     )
 
-    parser.add_argument(
-        "-e",
-        "--extra-var",
-        dest="extra_vars",
-        action="append",
-        default=[],
-        metavar="KEY=VALUE",
-        help=(
-            "Override or inject a variable in the optional [vars] INI section. "
-            "Can be passed multiple times. Example: -e odoo_version=19.0"
-        ),
-    )
-
-    parser.add_argument(
-        "-S",
-        "--set",
-        dest="ini_overrides",
-        action="append",
-        default=[],
-        metavar="SECTION:KEY=VALUE",
-        help=(
-            "Set or override a supported INI option. Missing supported sections/options are created. "
-            f"Can be passed multiple times. Example: --set {'docker:odoo_source=workspace' if target == 'docker' else 'odoo:version=19.0'}"
-        ),
-    )
+    _add_ini_override_options(parser, target)
 
     sync_group = parser.add_mutually_exclusive_group()
     sync_group.add_argument(
@@ -6990,7 +6994,7 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         '        --create-from-bundle|-i|--include)',
         '            mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
         '            compopt -o filenames 2>/dev/null || true; return ;;',
-        '        -e|--extra-var|-S|--set|--odoo-version) return ;;',
+        '        -e|--extra-var|-S|--set) return ;;',
         '    esac',
         '    if [[ "$cur" == --root=* ]]; then',
         '        local item',
@@ -7076,7 +7080,7 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '        --root) _files -/; return ;;',
         '        --create-bundle|--dry-run) [[ "$PREFIX" != -* ]] && _files && return ;;',
         '        --create-from-bundle|-i|--include) _files; return ;;',
-        '        -e|--extra-var|-S|--set|--odoo-version) return ;;',
+        '        -e|--extra-var|-S|--set) return ;;',
         '    esac',
         '    if [[ "$PREFIX" == -* ]]; then',
         '        compadd -- "${candidates[@]}"',
@@ -7142,7 +7146,7 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
                     extra = " -a '(__fish_complete_directories)'" if opt == '--dry-run' else " -r -a '(__fish_complete_directories)'"
                 elif kind == 'file':
                     extra = ' -F' if opt == '--create-bundle' else ' -r -F'
-                elif opt in ('--set', '-S', '--extra-var', '-e', '--odoo-version'):
+                elif opt in ('--set', '-S', '--extra-var', '-e'):
                     extra = ' -r -f'
                 else:
                     extra = ''
@@ -7192,7 +7196,7 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        $pathType = "file"',
         '    } elseif ($previous -in @("--create-from-bundle", "-i", "--include")) {',
         '        $pathType = "file"',
-        '    } elseif ($previous -in @("-S", "--set", "-e", "--extra-var", "--odoo-version")) {',
+        '    } elseif ($previous -in @("-S", "--set", "-e", "--extra-var")) {',
         '        return',
         '    } elseif ($wordToComplete.StartsWith("-")) {',
         '        $candidates = if ($optionSets.ContainsKey($action)) { $optionSets[$action] } else { $optionSets[""] }',
@@ -7262,7 +7266,7 @@ def _run_completion_cli(args: list[str]) -> int:
         workflow_prog = f"{prog} {target}"
         return {
             "": build_parser(workflow_prog, target),
-            "init": _build_init_parser(workflow_prog),
+            "init": _build_init_parser(workflow_prog, target),
             "setup": build_parser(f"{workflow_prog} setup", target, setup_command=True),
             **{name: _build_lifecycle_parser(name, workflow_prog, target)
                for name in _LIFECYCLE_COMMANDS},
@@ -7289,8 +7293,8 @@ def _render_project_readme(version: str, target: str) -> str:
 and the PostgreSQL server and client tools. PostgreSQL must be running
 and accessible to the configured database user."""
         getting_started = f"""Review `workspace/odoo-project-base.ini`, especially the Odoo version and local
-PostgreSQL connection settings. The example uses Odoo {version} and a local
-`odoo_dev` database. The example credentials are for local development only;
+PostgreSQL connection settings. The generated configuration uses Odoo {version}.
+The default credentials are for local development only;
 never commit real secrets.
 
 Run the following commands from the repository root:
@@ -7550,10 +7554,15 @@ workspace. A PostgreSQL database may live outside the workspace directory.
 """
 
 
-def _create_project_template(root: Path, version: str, target: str) -> None:
+def _create_project_template(
+        root: Path,
+        target: str,
+        vars_overrides: dict[str, str],
+        ini_overrides: dict[str, dict[str, str]],
+) -> None:
     """Create only project source/configuration files; never provision or overwrite."""
     ini = f"""[odoo]
-version = {version}
+version = {_DEFAULT_ODOO_VERSION}
 # Optional: use your own Git mirror and pin an exact commit.
 # repo = https://git.example.com/company/odoo.git
 # commit = <commit-sha>
@@ -7575,6 +7584,13 @@ db_name = odoo_dev
 db_user = odoo
 db_password = odoo
 """
+
+    # Validate the generated source before creating any project files.
+    _validate_ini_overrides(ini_overrides)
+    ini = _update_ini_values_preserving_layout(ini, vars_overrides, ini_overrides)
+    cp = configparser.ConfigParser(interpolation=_IniInterpolation())
+    cp.read_string(ini)
+    version = _parse_project_config(cp).odoo.version
 
     files = {
         ".gitignore": """# Generated workspace files and local configuration.
@@ -7615,26 +7631,26 @@ __pycache__/
         _logger.info("Created %s", path)
 
 
-def _build_init_parser(prog: str) -> argparse.ArgumentParser:
+def _build_init_parser(prog: str, target: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f"{prog} init",
         description="Create a project repository template without provisioning the workspace.",
     )
     parser.add_argument("directory", nargs="?", default=".", metavar="DIRECTORY",
                         help="Project directory (default: current directory).")
-    parser.add_argument("--odoo-version", default=_DEFAULT_ODOO_VERSION,
-                        choices=[f"{major}.0" for major in sorted(_ODOO_VENV_SETTINGS)],
-                        metavar="VERSION", help=f"Odoo version (default: {_DEFAULT_ODOO_VERSION}).")
+    _add_ini_override_options(parser, target)
     return parser
 
 
 def _run_init_cli(target: str, args: list[str], prog: str) -> int:
-    parser = _build_init_parser(prog)
+    parser = _build_init_parser(prog, target)
     opts = parser.parse_args(args)
     try:
         root = Path(opts.directory).expanduser().absolute()
-        _create_project_template(root, opts.odoo_version, target)
-    except (OSError, RuntimeError, ValueError) as exc:
+        vars_overrides = _parse_cli_vars(opts.extra_vars)
+        ini_overrides = _parse_cli_ini_overrides(opts.ini_overrides)
+        _create_project_template(root, target, vars_overrides, ini_overrides)
+    except Exception as exc:
         parser.error(str(exc))
     _logger.info("Project initialized in %s; run setup odoo-project-base.ini from %s to provision the workspace.",
                  root, root / "workspace")

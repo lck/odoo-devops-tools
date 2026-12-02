@@ -9,6 +9,11 @@
 ### Changed
 
 - Improved development workflow with a unified project layout, layered INI configuration, and clearer logging.
+- Support `--set` and `--extra-var` in `init`.
+
+### Removed
+
+- Remove `--odoo-version` from `init`
 
 ## 1.27.5 (2026-12-01)
 

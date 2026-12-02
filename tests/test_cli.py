@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import re
 import sys
 from pathlib import Path
@@ -54,7 +55,7 @@ class CLIContract(WorkspaceTest):
         for workflow in ("venv", "docker"):
             with self.subTest(workflow=workflow):
                 project = self.root / f"project {workflow}"
-                ok(cli(workflow, "init", project, "--odoo-version", "18.0"))
+                ok(cli(workflow, "init", project, "--set", "odoo:version=18.0"))
                 self.assertEqual(expected, {p.relative_to(project).as_posix()
                                             for p in project.rglob("*") if p.is_file()})
                 ini = (project / "workspace/odoo-project-base.ini").read_text(encoding="utf-8")
@@ -116,13 +117,57 @@ class CLIContract(WorkspaceTest):
 
     def test_init_invalid_options_and_help_have_no_side_effects(self):
         project = self.root / "missing"
-        fails(cli("venv", "init", project, "--odoo-version", "99.0"))
         for workflow in ("venv", "docker"):
             fails(cli(workflow, "init", project, "--name", "My ERP"), "unrecognized arguments")
             help_text = ok(cli(workflow, "init", project, "--help"))
-            self.assertIn("--odoo-version", help_text)
+            self.assertIn("--set", help_text)
+            self.assertIn("--extra-var", help_text)
+            self.assertNotIn("--odoo-version", help_text)
+            for options, message in (
+                (("--odoo-version", "18.0"), "unrecognized arguments"),
+                (("--set", "odoo:version=99.0"), "Unsupported Odoo version"),
+                (("-S", "malformed"), "Invalid -S/--set"),
+                (("-e", "malformed"), "Invalid -e/--extra-var"),
+                (("-S", "odoo:unknown=value"), "unsupported option"),
+                (("-S", "config:addons_path=unsafe"), "addons_path"),
+                (("-S", "docker:restart=invalid"), "Invalid option 'restart'"),
+            ):
+                with self.subTest(workflow=workflow, options=options):
+                    fails(cli(workflow, "init", project, *options), message)
+                    self.assertFalse(project.exists())
             self.assertNotIn("--name", help_text)
         self.assertFalse(project.exists())
+
+    def test_init_configuration_overrides(self):
+        for workflow in ("venv", "docker"):
+            with self.subTest(workflow=workflow):
+                project = self.root / workflow
+                ok(cli(workflow, "init", project,
+                       "-e", "release=17.0", "--extra-var", "release=18.0",
+                       "-e", "suffix=local", "-S", "vars:suffix=dev",
+                       "-S", "odoo:version=${vars:release}",
+                       "--set", "config:db_name=odoo_${vars:suffix}",
+                       "-S", "config:http_port=8070", "--set", "config:http_port=8071",
+                       "-S", "neutralize:paths=../neutralize/common\n../neutralize/testing"))
+                workspace = project / "workspace"
+                base = workspace / "odoo-project-base.ini"
+                original = base.read_bytes()
+                cp = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
+                cp.read(base, encoding="utf-8")
+                self.assertEqual(cp.get("odoo", "version", raw=True), "${vars:release}")
+                self.assertEqual(cp.get("odoo", "version"), "18.0")
+                self.assertEqual(cp.get("vars", "suffix"), "dev")
+                self.assertEqual(cp.get("config", "db_name"), "odoo_dev")
+                self.assertEqual(cp.get("config", "http_port"), "8071")
+                self.assertEqual(cp.get("neutralize", "paths").splitlines(),
+                                 ["../neutralize/common", "../neutralize/testing"])
+                self.assertIn(b"# Optional: use your own Git mirror", original)
+                self.assertIn("18.0", (project / "README.md").read_text(encoding="utf-8"))
+                self.assertFalse((workspace / "odoo-project.ini").exists())
+                ok(cli(workflow, "setup", base.name, "--no-provisioning-log", cwd=workspace))
+                self.assertEqual(base.read_bytes(), original)
+                cp.read(workspace / "odoo-project.ini", encoding="utf-8")
+                self.assertEqual(cp.get("config", "db_name"), "odoo_dev")
 
     def test_init_preserves_unrelated_files(self):
         original = self.ws / "LICENSE"
