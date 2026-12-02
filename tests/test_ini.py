@@ -30,6 +30,24 @@ class IniConfiguration(WorkspaceTest):
         self.assertIn("log_level = debug", ini)
         self.assertTrue((self.ws / ".odt-env/last-resolved-project.ini").exists())
 
+    def test_neutralize_paths_layer_and_cli_override(self):
+        base = self.root / "base.ini"
+        base.write_text(DEFAULT_INI + "[neutralize]\npaths =\n    common\n    development\n", encoding="utf-8")
+        extra = self.root / "local.ini"
+        extra.write_text("[neutralize]\npaths =\n    common\n    testing\n", encoding="utf-8")
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                ok(cli(workflow, "setup", base, "-i", extra, "--root", self.ws, "--no-provisioning-log"))
+                cp = odt._read_ini(self.ws / "odoo-project.ini")
+                self.assertEqual(odt._get_ini_list(cp, "neutralize", "paths"), ["common", "testing"])
+                self.setup_ws(workflow, "--set", "neutralize:paths=custom")
+                cp = odt._read_ini(self.ws / "odoo-project.ini")
+                self.assertEqual(odt._get_ini_list(cp, "neutralize", "paths"), ["custom"])
+                self.setup_ws(workflow, "--set", "neutralize:paths=")
+                cp = odt._read_ini(self.ws / "odoo-project.ini")
+                self.assertTrue(cp.has_option("neutralize", "paths"))
+                self.assertEqual(odt._get_ini_list(cp, "neutralize", "paths"), [])
+
     def test_overrides_do_not_duplicate_existing_sections(self):
         self.project("[odoo]\nversion = 19.0\n[config]\ndb_name = a\n")
         self.setup_ws("venv", "--set", "config:db_name=b")

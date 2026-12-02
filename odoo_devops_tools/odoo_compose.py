@@ -170,6 +170,7 @@ _INI_SET_SUPPORTED_OPTIONS = {
         "shallow",
         "path",
     },
+    "neutralize": {"paths"},
     "docker": {
         "base_image",
         "odoo_source",
@@ -1227,6 +1228,7 @@ def _validate_ini_overrides(
                         "addons.<name>",
                         "docker",
                         "docker.share.<name>",
+                        "neutralize",
                         "config",
                     ]
                 )
@@ -5952,7 +5954,7 @@ def _build_neutralize_parser(prog: str) -> argparse.ArgumentParser:
     parser.add_argument("--root", default=".", metavar="ROOT", help="Workspace directory (default: current directory).")
     parser.add_argument(
         "--dry-run", nargs="?", const="", default=None, metavar="OUTPUT_DIR",
-        help="Only save interpolated neutralize/*.sql to OUTPUT_DIR; default: .odt-env/neutralize-preview.",
+        help="Only save interpolated custom SQL to OUTPUT_DIR; default: .odt-env/neutralize-preview.",
     )
     return parser
 
@@ -5973,8 +5975,24 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
         db_name = _docker_default_db_name(cfg) if target == "docker" else _native_default_db_name(cfg)
         version = _parse_odoo_version(cfg.odoo.version)
         cp = _read_ini(ini_path, log_overrides=False)
+        layout = Layout.from_root(root)
+        default_directory = root / "neutralize"
+        if cp.has_option("neutralize", "paths"):
+            directories = [
+                _resolve_workspace_path(layout, path, default_directory)
+                for path in _get_ini_list(cp, "neutralize", "paths")
+            ]
+            for directory in directories:
+                if not directory.is_dir():
+                    raise _NeutralizeSqlError(f"Neutralization scripts path is not a directory: {directory}")
+        else:
+            directories = [default_directory] if default_directory.is_dir() else []
+
         # Resolve every SQL file before touching the database. Never change sources.
-        sql_files = sorted((root / "neutralize").glob("*.sql"))
+        sql_files = []
+        for directory in directories:
+            _logger.info("Neutralization scripts directory: %s", directory)
+            sql_files.extend(sorted(directory.glob("*.sql")))
         sql_contents = [
             (path, _render_neutralize_sql(path.read_text(encoding="utf-8"), cp))
             for path in sql_files if path.is_file()
@@ -5985,23 +6003,32 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
             if not directory.is_absolute():
                 directory = root / directory
             directory = directory.resolve()
-            for source, _ in sql_contents:
-                if (directory / source.name).resolve() == source.resolve():
-                    raise _NeutralizeSqlError("preview directory cannot overwrite source SQL")
+            # Preserve the old preview names for one directory. For multiple
+            # directories, number files in execution order to avoid collisions.
+            width = max(4, len(str(len(sql_contents))))
+            previews = [
+                (directory / (f"{index:0{width}d}-{source.name}" if len(directories) > 1 else source.name), sql)
+                for index, (source, sql) in enumerate(sql_contents, 1)
+            ]
+            source_paths = {source.resolve() for source, _ in sql_contents}
+            if directory in {path.resolve() for path in directories} or any(
+                destination.resolve() in source_paths for destination, _ in previews
+            ):
+                raise _NeutralizeSqlError("preview directory cannot overwrite source SQL")
             # Preview may contain secrets: create files atomically with mode 0600.
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            for source, sql in sql_contents:
+            for destination, sql in previews:
                 temp_path = None
                 try:
                     fd, name = tempfile.mkstemp(prefix=".neutralize-", dir=directory)
                     temp_path = Path(name)
                     with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
                         stream.write(sql)
-                    os.replace(temp_path, directory / source.name)
+                    os.replace(temp_path, destination)
                 finally:
                     if temp_path is not None:
                         temp_path.unlink(missing_ok=True)
-                _logger.info("Prepared neutralization SQL: %s", source.name)
+                _logger.info("Prepared neutralization SQL: %s", destination.name)
             _logger.info("SQL preview saved to: %s", directory)
             return 0
 
@@ -6046,7 +6073,6 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
                                     "-c", "/etc/odoo/odoo.conf", "-d", db_name]
             else:
                 executable = _venv_executable(root / "venv", "python")
-                layout = Layout.from_root(root)
                 odoo_bin = _resolve_odoo_path(layout, cfg.odoo) / "odoo-bin"
                 conf = layout.conf_path
                 if not executable.is_file() or not odoo_bin.is_file() or not conf.is_file():
@@ -6066,7 +6092,7 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
                 _run_neutralize_command(pg_execute + ["-c", sql], root, env=env)
 
         for source, sql in sql_contents:
-            _logger.info("Running workspace neutralization SQL: %s", source.name)
+            _logger.info("Running workspace neutralization SQL: %s", source)
             _run_neutralize_command(pg_execute, root, env=env, input_sql=sql)
         _logger.info("Database neutralization completed: %s", db_name)
         return 0
@@ -7510,7 +7536,8 @@ intentionally replacing an existing database or filestore.
 Place project-specific `.sql` scripts in `workspace/neutralize/`, with
 ordered filenames such as `01-project-settings.sql`. The directory starts
 empty; no project-specific SQL is executed by default. The CLI still runs
-its standard Odoo neutralization when requested.
+its standard Odoo neutralization when requested. To use different or multiple
+script directories, set `[neutralize] paths` in the project INI.
 
 Use `odoo-compose {target} neutralize --dry-run` to preview custom SQL before applying it.
 Only neutralize a development or test database, never the production database.

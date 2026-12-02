@@ -525,7 +525,7 @@ manifest.json
 odoo-project.ini
 ```
 
-The bundle does not contain the virtual environment, database data, logs, backups, generated configuration files, Docker artifacts, Git metadata, or provisioning history.
+The bundle does not contain the virtual environment, database data, logs, backups, generated configuration files, Docker artifacts, Git metadata, neutralization scripts, or provisioning history. Supply any configured neutralization directories separately when importing a bundle.
 
 Those machine-specific outputs are recreated on the target machine.
 
@@ -1434,7 +1434,7 @@ odoo-compose venv neutralize --dry-run ./preview-sql
 
 #### Workspace neutralization scripts
 
-After standard neutralization, the command executes optional Workspace neutralization scripts inside `ROOT/neutralize/`, sorted by filename:
+After standard neutralization, the command executes optional workspace SQL scripts. By default, it uses `ROOT/neutralize/`, sorted by filename:
 
 ```text
 neutralize/
@@ -1443,9 +1443,20 @@ neutralize/
 └── 03-set-ir-config-params.sql
 ```
 
-Execution stops at the first SQL error; if the directory is missing, only standard/legacy neutralization runs.
+To use different or multiple directories, configure `[neutralize]` in the project INI:
 
-Neutralization scripts accepts `${section:option}` references to the current project INI, including `[vars]` references.
+```ini
+[neutralize]
+paths =
+    neutralize/common
+    neutralize/testing
+```
+
+Directories are processed in the listed order, with SQL files sorted by filename within each directory (no recursion). All explicitly configured directories must exist before neutralization starts. If the default directory is missing, or `paths` is explicitly empty, only standard/legacy neutralization runs. Execution stops at the first SQL error.
+
+With multiple directories, `--dry-run` prefixes preview filenames with sequence numbers to preserve execution order and avoid name collisions. Use an empty output directory for a fresh preview.
+
+Neutralization scripts accept `${section:option}` references to the current project INI, including `[vars]` references.
 Each reference is inserted as a **quoted PostgreSQL text literal**—do **not** surround it with SQL quotes.
 
 `odoo-project.ini`:
@@ -1523,6 +1534,7 @@ The following sections are supported:
 - `[addons.<name>]` — optional addon sources
 - `[docker]` — optional Docker workflow/deploy generation settings
 - `[docker.share.<name>]` — optional host-directory shares mounted into the Odoo container
+- `[neutralize]` — optional custom neutralization script directories
 - `[config]` — optional Odoo server configuration values
 
 ### General rules
@@ -1534,7 +1546,7 @@ The following sections are supported:
 - The optional `[vars]` section is useful for reusable values referenced as `${vars:name}`.
 - Values from `[vars]` can be overridden or injected from the CLI with `-e name=value` / `--extra-var name=value`.
 - Supported project options can be set or overridden directly with `-S section:key=value` / `--set section:key=value`, even when the section or option is omitted from the INI file. Structured sections accept only their documented keys.
-- Multi-line values are used for lists such as `requirements`, `constraints`, `build_constraints`, and `requirements_ignore`.
+- Multi-line values are used for lists such as `requirements`, `constraints`, `build_constraints`, `requirements_ignore`, and `paths`.
 
 ### `[vars]`
 
@@ -1759,6 +1771,23 @@ odoo-compose docker setup \
   --set docker.share.exchange:source=/mnt/nfs/exchange \
   --set docker.share.exchange:target=/mnt/exchange
 ```
+
+### `[neutralize]`
+
+This section is optional.
+
+- `paths` — ordered, multi-line list of custom SQL script directories. Relative paths are resolved from workspace ROOT; absolute paths are supported. If omitted, defaults to `ROOT/neutralize/` (optional).
+
+Example:
+
+```ini
+[neutralize]
+paths =
+    neutralize/common
+    neutralize/testing
+```
+
+See the [neutralize command](#neutralize) for execution and preview behavior.
 
 ### `[config]`
 

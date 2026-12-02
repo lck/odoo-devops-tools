@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Support multiple neutralization script directories.
+
 ### Changed
 
 - Improved development workflow with a unified project layout, layered INI configuration, and clearer logging.

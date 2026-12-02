@@ -200,3 +200,93 @@ def test_bundle_member_and_checksum(tmp_path):
     lock.write_bytes(b"package==2\n")
     with pytest.raises(Exception, match="checksum failed"):
         odt._verify_extracted_bundle(tmp_path, manifest)
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+def test_neutralize_multiple_directories(tmp_path, target, caplog):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    common = tmp_path / "common scripts"
+    common.mkdir()
+    testing = tmp_path / "testing"
+    testing.mkdir()
+    # The first directory sorts after the second by filename; repeated names
+    # must not overwrite one another in the preview.
+    (common / "02-last.sql").write_text("SELECT 2;", encoding="utf-8")
+    (common / "01-first.sql").write_text("SELECT ${vars:value};", encoding="utf-8")
+    (testing / "01-first.sql").write_text("SELECT 3;", encoding="utf-8")
+    (common / "nested").mkdir()
+    (common / "nested/ignored.sql").write_text("SELECT 4;", encoding="utf-8")
+    (common / "ignored.txt").write_text("ignored", encoding="utf-8")
+    (common / "ignored.sql").mkdir()
+    project(root, f"[config]\ndb_name = demo\n[vars]\nvalue = hello\n"
+                  f"[neutralize]\npaths =\n    ../common scripts\n    {testing}\n")
+    args = ["--root", str(root)]
+    expected = ["SELECT E'hello';", "SELECT 2;", "SELECT 3;"]
+    with caplog.at_level("INFO"), patch.object(odt.subprocess, "run") as run:
+        assert odt._run_neutralize_cli(target, args + ["--dry-run"], "odoo-compose") == 0
+        run.assert_not_called()
+    preview = root / ".odt-env/neutralize-preview"
+    files = sorted(preview.iterdir())
+    assert [p.name for p in files] == ["0001-01-first.sql", "0002-02-last.sql", "0003-01-first.sql"]
+    assert [p.read_text(encoding="utf-8") for p in files] == expected
+    assert caplog.text.index(str(common.resolve())) < caplog.text.index(str(testing.resolve()))
+    assert (common / "01-first.sql").read_text(encoding="utf-8") == "SELECT ${vars:value};"
+
+    layout = odt.Layout.from_root(root)
+    for path in (odt._venv_executable(layout.venv_dir), layout.odoo_dir / "odoo-bin", layout.conf_path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    with patch.object(odt.subprocess, "run") as run, patch.object(odt, "_run_neutralize_command") as execute:
+        run.return_value.returncode = 0
+        run.return_value.stdout = b"demo\n"
+        assert odt._run_neutralize_cli(target, args, "odoo-compose") == 0
+        run.assert_called_once()
+        assert "neutralize" in execute.call_args_list[0].args[0]
+        assert [call.kwargs["input_sql"] for call in execute.call_args_list[1:]] == expected
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+@pytest.mark.parametrize("setting,expected", [
+    ("", ["default.sql"]), ("[neutralize]\n", ["default.sql"]),
+    ("[neutralize]\npaths =\n", []),
+    ("[neutralize]\npaths = custom\n", ["custom.sql"]),
+])
+def test_neutralize_default_empty_and_single_path(tmp_path, target, setting, expected):
+    project(tmp_path, "[config]\ndb_name = demo\n" + setting)
+    for dirname, filename in (("neutralize", "default.sql"), ("custom", "custom.sql")):
+        directory = tmp_path / dirname
+        directory.mkdir()
+        (directory / filename).write_text("SELECT 1;", encoding="utf-8")
+    with patch.object(odt.subprocess, "run") as run:
+        assert odt._run_neutralize_cli(target, ["--root", str(tmp_path), "--dry-run"], "odoo-compose") == 0
+        run.assert_not_called()
+    assert sorted(p.name for p in (tmp_path / ".odt-env/neutralize-preview").iterdir()) == expected
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+@pytest.mark.parametrize("invalid", ["missing", "file", "bad_sql"])
+def test_neutralize_validates_all_sources_before_database_or_preview(tmp_path, target, invalid, caplog):
+    project(tmp_path, f"[config]\ndb_name = demo\n[neutralize]\npaths =\n    valid\n    {invalid}\n")
+    (tmp_path / "valid").mkdir()
+    (tmp_path / "valid/01.sql").write_text("SELECT 1;", encoding="utf-8")
+    (tmp_path / "file").touch()
+    (tmp_path / "bad_sql").mkdir()
+    (tmp_path / "bad_sql/02.sql").write_text("SELECT ${vars:missing};", encoding="utf-8")
+    args = ["--root", str(tmp_path)]
+    with patch.object(odt.subprocess, "run") as run, patch.object(odt, "_run_neutralize_command") as execute:
+        assert odt._run_neutralize_cli(target, args, "odoo-compose") == 1
+        assert odt._run_neutralize_cli(target, args + ["--dry-run"], "odoo-compose") == 1
+        run.assert_not_called()
+        execute.assert_not_called()
+    assert not (tmp_path / ".odt-env/neutralize-preview").exists()
+    assert ("missing interpolation reference" if invalid == "bad_sql" else "is not a directory") in caplog.text
+
+
+def test_neutralize_preview_cannot_write_into_source_directory(tmp_path):
+    project(tmp_path, "[neutralize]\npaths =\n    common\n    testing\n")
+    for name in ("common", "testing"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "01.sql").write_text("SELECT 1;", encoding="utf-8")
+    assert odt._run_neutralize_cli("docker", ["--root", str(tmp_path), "--dry-run", "testing"], "odoo-compose") == 1
+    assert [p.name for p in (tmp_path / "testing").iterdir()] == ["01.sql"]
