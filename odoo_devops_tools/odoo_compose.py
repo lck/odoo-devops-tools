@@ -795,8 +795,6 @@ def _write_default_project_ini_template(ini_path: Path) -> None:
         atomic=True,
     )
 
-    _logger.info("Created default project INI template: %s", ini_path)
-
 
 def _resolved_ini_for_manifest(
         ini_path: Path,
@@ -899,7 +897,7 @@ def _save_effective_ini_copy(
         ini_overrides=ini_overrides,
         log_overrides=False,
     )
-    source_ini_path = _save_remote_ini_source_copy(ini_path)
+    _save_remote_ini_source_copy(ini_path)
     resolved_ini = _ini_for_effective_file(cp)
 
     _write_text_file(
@@ -909,14 +907,8 @@ def _save_effective_ini_copy(
         atomic=True,
     )
 
-    resolved_project_ini_path = _save_resolved_project_ini_copy(ini_path, resolved_ini)
-
-    _logger.info(
-        "Saved effective INI to workspace root: %s (original source/template: %s, resolved copy: %s)",
-        ini_path,
-        source_ini_path,
-        resolved_project_ini_path,
-    )
+    _save_resolved_project_ini_copy(ini_path, resolved_ini)
+    _logger.info("Saved effective configuration: %s", ini_path)
 
 
 def _update_ini_values_preserving_layout(
@@ -1004,13 +996,13 @@ def _update_ini_values_preserving_layout(
     return "".join(lines)
 
 
-def _save_workspace_ini_overrides(
+def _save_workspace_ini(
         source_ini: Path,
         workspace_ini: Path,
         vars_overrides: Optional[dict[str, str]],
         ini_overrides: Optional[dict[str, dict[str, str]]],
 ) -> None:
-    """Persist --set/-e only to ROOT/odoo-project.ini, preserving source layout."""
+    """Materialize ROOT/odoo-project.ini, preserving the local source layout."""
     # Reject invalid effective values before touching the workspace file.
     load_project_config(
         source_ini, vars_overrides=vars_overrides,
@@ -1030,11 +1022,8 @@ def _save_workspace_ini_overrides(
     temp_path.write_bytes(updated.encode("utf-8"))
     os.replace(temp_path, workspace_ini)
     _chmod_private(workspace_ini)
-    resolved_copy = _save_resolved_project_ini_copy(workspace_ini, resolved_ini)
-    _logger.info(
-        "Saved CLI overrides to workspace INI: %s (original source: %s, resolved copy: %s)",
-        workspace_ini, source_copy, resolved_copy,
-    )
+    _save_resolved_project_ini_copy(workspace_ini, resolved_ini)
+    _logger.info("Saved effective configuration: %s", workspace_ini)
 
 
 def _refresh_last_ini_snapshots(
@@ -4743,6 +4732,7 @@ def _log_setup_summary(
 
     if project_ini_status:
         _logger.info("  Project INI:")
+        _logger.info("  - Effective configuration: %s", layout.project_ini)
         _logger.info("  - %s", project_ini_status)
 
     effective_source_ini_layers = list(source_ini_layers or [str(ini_path)])
@@ -5564,7 +5554,7 @@ def _prepare_included_project_ini(
         _save_ini_layer_source_copies(root, layer_paths)
         _merge_ini_layers_to_workspace_ini(layer_paths, output_path)
         if vars_overrides or ini_overrides:
-            _save_workspace_ini_overrides(
+            _save_workspace_ini(
                 output_path, output_path, vars_overrides, ini_overrides,
             )
         else:
@@ -7267,11 +7257,12 @@ def _run_completion_cli(args: list[str]) -> int:
 
 def _render_project_readme(version: str, target: str) -> str:
     """Render the shared repository template with workflow-specific instructions."""
+    setup_flags = "--sync --create-venv" if target == "venv" else "--sync"
     if target == "venv":
         requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
 and the PostgreSQL server and client tools. PostgreSQL must be running
 and accessible to the configured database user."""
-        getting_started = f"""Review `workspace/odoo-project.ini`, especially the Odoo version and local
+        getting_started = f"""Review `workspace/odoo-project-base.ini`, especially the Odoo version and local
 PostgreSQL connection settings. The example uses Odoo {version} and a local
 `odoo_dev` database. The example credentials are for local development only;
 never commit real secrets.
@@ -7280,7 +7271,7 @@ Run the following commands from the repository root:
 
 ```bash
 cd workspace
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup odoo-project-base.ini --sync --create-venv
 odoo-compose venv run
 ```
 
@@ -7305,7 +7296,8 @@ odoo-compose venv run
 Press `Ctrl+C` in the running terminal to stop Odoo. To restart it, stop it
 and run the same command again."""
         dependency_update = ("After changing Python dependencies or adding addon sources, stop Odoo and\n"
-                             "run `odoo-compose venv setup --sync --create-venv` again.")
+                             "run setup with `--sync --create-venv` again. Specify the base INI and\n"
+                             "any local layers if the configuration has changed.")
         restore = """Stop Odoo with `Ctrl+C` in its running terminal before restoring its database
 and filestore:
 
@@ -7320,12 +7312,12 @@ odoo-compose venv run
         requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
 and Docker with the Compose plugin. Docker must be running and accessible.
 PostgreSQL is provided by the generated Compose environment."""
-        getting_started = f"""Review `workspace/odoo-project.ini`, especially the Odoo version ({version}).
+        getting_started = f"""Review `workspace/odoo-project-base.ini`, especially the Odoo version ({version}).
 Run the following commands from the repository root:
 
 ```bash
 cd workspace
-odoo-compose docker setup --sync
+odoo-compose docker setup odoo-project-base.ini --sync
 odoo-compose docker up --build
 ```
 
@@ -7352,8 +7344,9 @@ Stop the workspace (preserving data):
 ```bash
 odoo-compose docker down
 ```"""
-        dependency_update = ("After changing Python dependencies or adding addon sources, run\n"
-                             "`odoo-compose docker setup --sync` and `odoo-compose docker up --build`.")
+        dependency_update = ("After changing Python dependencies or adding addon sources, run setup with\n"
+                             "`--sync` again. Specify the base INI and any local layers if the\n"
+                             "configuration has changed, then run `odoo-compose docker up --build`.")
         restore = """Stop only the Odoo service before restoring its database and filestore.
 Keep PostgreSQL running for the restore operations:
 
@@ -7377,16 +7370,19 @@ locally generated workspace managed by [odoo-devops-tools](https://github.com/lc
 addons/                     # Custom addon sources
 third-party/                # Vendored external addon sources
 workspace/
-    odoo-project.ini        # Workspace definition
+    odoo-project-base.ini   # Shared configuration
+    odoo-project-local.ini  # Optional local overrides (ignored)
+    odoo-project.ini        # Generated effective configuration (ignored)
     neutralize/             # Project-specific neutralization SQL scripts
 .gitignore
 README.md
 ```
 
-Git tracks the source code, project configuration and neutralization scripts.
-Generated workspace files are ignored. The `.gitkeep` files keep empty
-source and script directories in Git; they can be removed once those
-directories contain tracked files.
+Git tracks the source code, base configuration and neutralization scripts.
+Local overrides and generated workspace files are ignored. The local and
+effective INI files are not created by initialization. The `.gitkeep` files
+keep empty source and script directories in Git; they can be removed once
+those directories contain tracked files.
 
 ## Getting started
 
@@ -7406,7 +7402,31 @@ its configured base image by default; set `[docker].odoo_source = workspace`
 if you want to run the workspace Odoo source.
 
 The repository layout supports both workflows. When switching to Venv,
-configure the native PostgreSQL connection in `workspace/odoo-project.ini`.
+configure the native PostgreSQL connection in the base or local INI.
+
+## Configuration layers
+
+Keep shared settings in `workspace/odoo-project-base.ini`. For personal
+settings, optionally create `workspace/odoo-project-local.ini`, for example:
+
+```ini
+[config]
+db_name = my_project_dev
+http_port = 8070
+```
+
+Keep real credentials in the ignored local INI, not in the base file.
+From `workspace/`, apply the base and optional local settings explicitly:
+
+```bash
+odoo-compose {target} setup odoo-project-base.ini -i odoo-project-local.ini {setup_flags}
+```
+
+Later layers override earlier ones. Setup saves the
+result as `odoo-project.ini`; subsequent commands (including setup without an
+explicit INI) use that effective configuration. Reapply the base and all desired
+layers whenever you change them; they are not discovered or reloaded automatically.
+For configuration-only changes, omit the provisioning flags.
 
 ## Daily development
 
@@ -7453,7 +7473,7 @@ Place custom modules in `addons/`. Import external addon sources into
 `third-party/` and keep them in this repository as ordinary tracked files,
 not submodules. Record their upstream repositories and revisions.
 
-Register each external source in `workspace/odoo-project.ini`, for example:
+Register each external source in `workspace/odoo-project-base.ini`, for example:
 
 ```ini
 [addons.oca-web]
@@ -7530,9 +7550,9 @@ db_password = odoo
 """
 
     files = {
-        ".gitignore": """# Generated workspace files; keep the project definition and neutralization scripts.
+        ".gitignore": """# Generated workspace files and local configuration.
 /workspace/*
-!/workspace/odoo-project.ini
+!/workspace/odoo-project-base.ini
 !/workspace/neutralize/
 
 # Python bytecode generated during development.
@@ -7542,7 +7562,7 @@ __pycache__/
         "README.md": _render_project_readme(version, target),
         "addons/.gitkeep": "",
         "third-party/.gitkeep": "",
-        "workspace/" + _DEFAULT_PROJECT_INI_NAME: ini,
+        "workspace/odoo-project-base.ini": ini,
         "workspace/neutralize/.gitkeep": "",
     }
 
@@ -7589,7 +7609,7 @@ def _run_init_cli(target: str, args: list[str], prog: str) -> int:
         _create_project_template(root, opts.odoo_version, target)
     except (OSError, RuntimeError, ValueError) as exc:
         parser.error(str(exc))
-    _logger.info("Project initialized in %s; run setup from %s to provision the workspace.",
+    _logger.info("Project initialized in %s; run setup odoo-project-base.ini from %s to provision the workspace.",
                  root, root / "workspace")
     return 0
 
@@ -7642,15 +7662,25 @@ def _prepare_setup_source(
 
         try:
             created_default_ini = not ini_path.exists()
-            _write_default_project_ini_template(ini_path)
             if created_default_ini:
+                _logger.info("No project configuration specified.")
+                other_inis = sorted(path.name for path in root_override.iterdir()
+                                    if path.suffix.lower() == ".ini" and path.is_file())
+                if other_inis:
+                    _logger.warning(
+                        "No %s found, but other INI files exist:\n  %s\n\n"
+                        "To use another project configuration, specify its path explicitly.",
+                        _DEFAULT_PROJECT_INI_NAME, "\n  ".join(other_inis),
+                    )
+                _logger.info("Creating default workspace configuration: %s", ini_path)
                 project_ini_status = f"created and used ROOT/{_DEFAULT_PROJECT_INI_NAME}"
             else:
                 project_ini_status = f"used existing ROOT/{_DEFAULT_PROJECT_INI_NAME}"
-                _logger.info("Project INI already exists, leaving it in place: %s", ini_path)
+                _logger.info("Using existing workspace configuration: %s", ini_path)
+            _write_default_project_ini_template(ini_path)
 
             if vars_overrides or ini_overrides:
-                _save_workspace_ini_overrides(
+                _save_workspace_ini(
                     ini_path, ini_path, vars_overrides, ini_overrides,
                 )
             elif created_default_ini:
@@ -7682,6 +7712,9 @@ def _prepare_setup_source(
             _describe_cli_ini_source_for_report(parser, raw_source)
             for raw_source in raw_explicit_sources
         ]
+        _logger.info("Loading project configuration: %s", source_ini_layers[0])
+        for source_layer in source_ini_layers[1:]:
+            _logger.info("Including configuration: %s", source_layer)
         if default_ini_layer_index is not None:
             project_ini_status = (
                 f"used existing ROOT/{_DEFAULT_PROJECT_INI_NAME} as explicit source layer "
@@ -7746,6 +7779,7 @@ def _prepare_setup_source(
                 preserved_db_name = _existing_workspace_db_name(root_override)
             default_ini_existed = default_ini_path.is_file()
             source_ini_layers = [_describe_cli_ini_source_for_report(parser, args.ini)]
+            _logger.info("Loading project configuration: %s", source_ini_layers[0])
             if default_ini_existed:
                 project_ini_status = (
                     f"ignored existing ROOT/{_DEFAULT_PROJECT_INI_NAME}; "
@@ -7761,7 +7795,7 @@ def _prepare_setup_source(
                     ini_path = _copy_url_ini_to_root(url_ini_source, root_override)
 
                 if vars_overrides or ini_overrides:
-                    _save_workspace_ini_overrides(
+                    _save_workspace_ini(
                         ini_path, ini_path, vars_overrides, ini_overrides,
                     )
                 else:
@@ -7775,6 +7809,7 @@ def _prepare_setup_source(
         else:
             ini_path = _resolve_local_ini_path(parser, args.ini)
             source_ini_layers = [_path_for_report(ini_path)]
+            _logger.info("Loading project configuration: %s", source_ini_layers[0])
 
             if args.root:
                 root_override = _validate_root_override(parser, args.root)
@@ -7785,9 +7820,19 @@ def _prepare_setup_source(
             if target == "venv":
                 preserved_db_name = _existing_workspace_db_name(effective_root)
             default_ini_path = effective_root / _DEFAULT_PROJECT_INI_NAME
-            if vars_overrides or ini_overrides:
+            same_source = _same_path(ini_path, default_ini_path)
+            if same_source:
+                project_ini_status = f"used existing ROOT/{_DEFAULT_PROJECT_INI_NAME}"
+            elif default_ini_path.is_file():
+                project_ini_status = (
+                    f"replaced existing ROOT/{_DEFAULT_PROJECT_INI_NAME} with explicit local INI source"
+                )
+            else:
+                project_ini_status = f"created ROOT/{_DEFAULT_PROJECT_INI_NAME} from explicit local INI source"
+
+            if not same_source or vars_overrides or ini_overrides:
                 try:
-                    _save_workspace_ini_overrides(
+                    _save_workspace_ini(
                         ini_path, default_ini_path, vars_overrides, ini_overrides,
                     )
                     ini_path = default_ini_path
@@ -7795,17 +7840,6 @@ def _prepare_setup_source(
                 except Exception as e:
                     _logger.error('%s', e)
                     raise SystemExit(1)
-            if _same_path(ini_path, default_ini_path):
-                project_ini_status = f"used existing ROOT/{_DEFAULT_PROJECT_INI_NAME}"
-            elif default_ini_path.is_file():
-                project_ini_status = (
-                    f"ignored existing ROOT/{_DEFAULT_PROJECT_INI_NAME}; "
-                    "explicit local INI source was used"
-                )
-            else:
-                project_ini_status = (
-                    f"explicit local INI source was used; no existing ROOT/{_DEFAULT_PROJECT_INI_NAME}"
-                )
 
     return ini_path, root_override, source_ini_layers, project_ini_status, preserved_db_name, source_snapshot_ready
 
@@ -7960,7 +7994,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         try:
             ini_path, _bundle_manifest = extract_workspace_bundle(bundle_path, bundle_root)
             if vars_overrides or ini_overrides:
-                _save_workspace_ini_overrides(
+                _save_workspace_ini(
                     ini_path, ini_path, vars_overrides, ini_overrides,
                 )
             sync_project(

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Improved development workflow with a unified project layout, layered INI configuration, and clearer logging.
+
 ## 1.27.5 (2026-12-01)
 
 ### Added

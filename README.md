@@ -117,27 +117,44 @@ Restart your shell or reload its configuration to activate completion. For examp
 - **Docker workflow (`odoo-compose docker`)** — run Odoo and PostgreSQL with the generated Docker Compose environment.
 - **Native development with venv (`odoo-compose venv`)** — run Odoo directly on the host using a generated Python virtual environment.
 
-Every workspace command must specify its workflow explicitly (`docker` or `venv`); no implicit default is used. Both share the same `odoo-project.ini` project definition. `odoo-compose --help`, `odoo-compose --version` and `odoo-compose completion SHELL` remain global.
+Every workspace command must specify its workflow explicitly (`docker` or `venv`); no implicit default is used. Both use the same effective workspace configuration, `odoo-project.ini`. `odoo-compose --help`, `odoo-compose --version` and `odoo-compose completion SHELL` remain global.
+
+### Recommended project layout
+
+Keep addon sources and shared configuration under version control, while keeping
+generated workspace files and local settings outside version control.
+
+```text
+my-project/
+├── addons/                     # Custom addons (tracked)
+├── third-party/                # Vendored external addons (tracked)
+├── workspace/
+│   ├── odoo-project-base.ini   # Shared configuration (tracked)
+│   ├── odoo-project-local.ini  # Optional local overrides (ignored)
+│   ├── odoo-project.ini        # Effective configuration (generated, ignored)
+│   └── neutralize/             # Neutralization scripts (tracked)
+├── .gitignore
+└── README.md
+```
+
+The `init` command scaffolds this layout for both Docker and Venv workflows.
+This layout is recommended, not required. All subsequent usage examples follow
+this convention.
+
+#### Configuration layers
+
+Separating shared configuration (`odoo-project-base.ini`) from local overrides (`odoo-project-local.ini`) keeps project settings version-controlled while allowing developers to customize their environments independently.
+
+Setup combines these layers into `odoo-project.ini`, providing a single effective configuration for all subsequent workspace operations.
 
 ## 1. Docker workflow
 
-Create a new workspace:
+Create the project, provision its workspace and start the Docker Compose environment:
 
 ```bash
-odoo-compose docker setup ./odoo19
-```
-
-This creates `./odoo19/odoo-project.ini` with this initial content:
-
-```ini
-[odoo]
-version = 19.0
-```
-
-Then prepare and start the Docker Compose environment:
-
-```bash
-cd ./odoo19
+odoo-compose docker init my-project
+cd my-project/workspace
+odoo-compose docker setup odoo-project-base.ini --sync
 odoo-compose docker up --build
 ```
 
@@ -159,28 +176,33 @@ Docker Compose runs both Odoo and PostgreSQL. Odoo is available at http://localh
 
 ### 1.1. Adding extra addons
 
-To extend Odoo with additional functionality, add extra addons through `[addons.<name>]` sections in `odoo-project.ini`.
-
-In this example, we add two Git-based addon repositories, `OCA/web` and `OCA/helpdesk`:
+Place custom modules in `addons/` (already configured by `init`). Import the
+`OCA/web` and `OCA/helpdesk` addon sources into `third-party/oca-web/` and
+`third-party/oca-helpdesk/` in the project repository, respectively. Register them
+in `workspace/odoo-project-base.ini`:
 
 ```ini
 [addons.oca-web]
-repo = https://github.com/OCA/web.git
-branch = ${odoo:version}
+path = ../third-party/oca-web
 
 [addons.oca-helpdesk]
-repo = https://github.com/OCA/helpdesk.git
-branch = ${odoo:version}
+path = ../third-party/oca-helpdesk
 ```
 
-Sync the addon repositories and regenerate the Docker environment:
+For each source, place an optional `requirements.txt` directly in the configured
+addon directory. Git-managed addons using `repo` and `branch` are also supported;
+see the [addon source reference](#addonsname).
+
+Apply the changed base INI and regenerate the Docker environment:
 
 ```bash
-odoo-compose docker setup --sync
+odoo-compose docker setup odoo-project-base.ini --sync
 odoo-compose docker up --build
 ```
 
-The repositories are cloned into `ROOT/odoo-addons/` and bind-mounted into the Odoo container. Python dependencies from the selected addon directories' `requirements.txt` files are included when rebuilding the Docker image.
+The local addon directories are bind-mounted into the Odoo container; `--sync`
+only synchronizes Git-managed sources. Python dependencies from the selected addon
+directories' `requirements.txt` files are included when rebuilding the Docker image.
 
 Install the new modules:
 
@@ -200,7 +222,7 @@ By default, the generated Docker workflow runs the Odoo provided by `[docker].ba
 
 Use `odoo_source = workspace` when you need to run Odoo from the workspace source.
 
-For example:
+For example, update `odoo-project-base.ini`:
 
 ```ini
 [odoo]
@@ -215,7 +237,7 @@ odoo_source = workspace
 Sync the Odoo source and generate the Docker artifacts:
 
 ```bash
-odoo-compose docker setup --sync
+odoo-compose docker setup odoo-project-base.ini --sync
 odoo-compose docker up --build
 ```
 
@@ -223,7 +245,7 @@ The resolved Odoo source is bind-mounted read-only at `/opt/odoo`. The Odoo Pyth
 
 ### 1.3. Mail testing with Mailpit
 
-Enable Mailpit in the local Docker workflow when you need to inspect or test email without sending it to a real SMTP server:
+Enable Mailpit in the local Docker workflow when you need to inspect or test email without sending it to a real SMTP server. These `--set` examples update the effective configuration; keep permanent settings in the base or local INI instead:
 
 ```bash
 odoo-compose docker setup --set docker:mailpit_enabled=true
@@ -245,7 +267,7 @@ Mailpit is generated only for the local Docker workflow and is not included in t
 
 ### 1.4. Sharing host directories
 
-Use `[docker.share.<name>]` sections to expose host directories to the Odoo container as read-write bind mounts:
+Use `[docker.share.<name>]` sections in the base or local INI to expose host directories to the Odoo container as read-write bind mounts:
 
 ```ini
 [docker.share.exchange]
@@ -257,9 +279,16 @@ target = /mnt/exchange
 
 `odoo-compose` does not create the source directory or change its ownership or permissions; host provisioning or the deployment process must prepare the directory before Docker starts.
 
+Apply the changed configuration and start the services:
+
+```bash
+odoo-compose docker setup odoo-project-base.ini
+odoo-compose docker up
+```
+
 ### 1.5. Limiting Docker Compose resources
 
-You can optionally set CPU and memory limits for each service in the generated `compose.yaml` using `[docker]` in `odoo-project.ini`:
+You can optionally set CPU and memory limits for each service in the generated `compose.yaml` using `[docker]` in `odoo-project-base.ini` (or your local overrides):
 
 ```ini
 [docker]
@@ -276,9 +305,10 @@ mailpit_mem_limit = 256m
 
 Each option is independent and optional. If an option is missing or empty, `odoo-compose` omits that limit from the Compose service; no CPU or memory limit is imposed by the generator. CPU values must be positive decimal numbers (such as `0.5` or `2.0`). Memory limits must be positive amounts (such as `256m`, `2g`, or `4g`); zero and negative values are rejected. A memory limit is a hard container limit: exceeding it may cause an out-of-memory termination, so size it for your workload.
 
-Apply the updated resource limits and start the services. `up` regenerates the Compose configuration automatically, so no separate `setup` or image rebuild is necessary:
+Apply the updated resource limits and start the services. No image rebuild is necessary:
 
 ```bash
+odoo-compose docker setup odoo-project-base.ini
 odoo-compose docker up
 ```
 
@@ -292,11 +322,9 @@ Addon modules are staged into the build context so the resulting image does not 
 odoo-compose docker setup --sync --create-docker-deploy
 ```
 
-When `[docker].odoo_source = workspace`, sync the Odoo source as well:
-
-```bash
-odoo-compose docker setup --sync --create-docker-deploy
-```
+With `[docker].odoo_source = workspace`, `--sync` also synchronizes the Odoo source.
+This example uses the existing effective configuration. If you have changed the base
+or local INI, explicitly pass those layers to setup.
 
 This additionally creates:
 
@@ -321,72 +349,49 @@ With `odoo_source = workspace`, the resolved Odoo source is also staged under `d
 
 In this workflow, Odoo runs directly on the host using a generated Python virtual environment.
 
-Create the workspace with the Odoo source and virtual environment:
+Create the project and provision its Odoo source and virtual environment:
 
 ```bash
-odoo-compose venv setup ./odoo19 --sync --create-venv \
-  --set config:db_host=127.0.0.1 \
-  --set config:db_name=odoo \
-  --set config:db_user=odoo \
-  --set config:db_password=odoo
+odoo-compose venv init my-project
+cd my-project/workspace
 ```
 
-> **Note**
-> Make sure PostgreSQL is running at the configured host and the configured database user exists.
-
-This creates `./odoo19/odoo-project.ini` with this initial content:
-
-```ini
-[odoo]
-version = 19.0
-
-[config]
-db_host = 127.0.0.1
-db_name = odoo
-db_user = odoo
-db_password = odoo
-```
-
-Then start Odoo in the background:
+Review the generated `odoo-project-base.ini`, which includes sample local
+PostgreSQL connection settings. Make sure PostgreSQL is running and the
+configured database user exists. Keep real credentials in the ignored local INI.
 
 ```bash
-cd ./odoo19
-odoo-compose venv up
-odoo-compose venv status
-```
-
-Odoo starts with the generated configuration from `./odoo-configs/odoo-server.conf` and is available at http://localhost:8069.
-
-Use `odoo-compose venv run` instead to run in the foreground:
-
-```bash
-cd ./odoo19
+odoo-compose venv setup odoo-project-base.ini --sync --create-venv
 odoo-compose venv run
 ```
 
+Odoo starts in the foreground with `./odoo-configs/odoo-server.conf` and is
+available at http://localhost:8069. Press `Ctrl+C` to stop it.
+
+For developer-specific overrides, add `-i odoo-project-local.ini` to the setup
+command as described under [Configuration layers](#configuration-layers).
+
 ### 2.1. Adding extra addons
 
-To extend Odoo with additional functionality, add extra addons through `[addons.<name>]` sections in `odoo-project.ini`.
-
-In this example, we add two Git-based addon repositories, `OCA/web` and `OCA/helpdesk`:
+As in the Docker workflow, put custom modules in `addons/` and vendored external
+sources in `third-party/`. Add their local paths to `odoo-project-base.ini`, for example:
 
 ```ini
 [addons.oca-web]
-repo = https://github.com/OCA/web.git
-branch = ${odoo:version}
+path = ../third-party/oca-web
 
 [addons.oca-helpdesk]
-repo = https://github.com/OCA/helpdesk.git
-branch = ${odoo:version}
+path = ../third-party/oca-helpdesk
 ```
 
-Sync the addon repositories and recreate the Python environment to include their dependencies:
+Apply the changed base INI and recreate the Python environment to include their dependencies:
 
 ```bash
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup odoo-project-base.ini --sync --create-venv
 ```
 
-The repositories are cloned into `ROOT/odoo-addons/` and automatically added to the generated `addons_path`. Python dependencies from the selected addon directories' `requirements.txt` files are included in the virtual environment.
+The selected local directories are automatically added to `addons_path`. Python
+dependencies from their `requirements.txt` files are included in the virtual environment.
 
 Install the new modules:
 
@@ -410,7 +415,7 @@ If you already have a suitable system Python installed, you can disable managed 
 
 #### 2.2.1. Update the project file
 
-Disable managed Python by adding `python_version = 3.11` and `managed_python = false` to the `odoo-project.ini` file.
+Disable managed Python by adding `python_version = 3.11` and `managed_python = false` to `odoo-project-base.ini` or `odoo-project-local.ini`.
 
 > **Note**
 > Set `python_version` to the Python version you want to use from your local system.
@@ -424,10 +429,10 @@ python_version = 3.11
 
 #### 2.2.2. Update the workspace
 
-After changing the project file, run `odoo-compose` again from the workspace root:
+After changing the project file, run `odoo-compose` again from `workspace/`, including any local layers you use:
 
 ```bash
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup odoo-project-base.ini --sync --create-venv
 ```
 
 This recreates the virtual environment at `ROOT/venv` using the system Python.
@@ -437,7 +442,7 @@ This recreates the virtual environment at `ROOT/venv` using the system Python.
 
 ## 3. Managing Python requirements
 
-The `[virtualenv]` section controls additional Python dependencies used when provisioning both the native virtual environment and generated Docker images.
+The `[virtualenv]` section in the base or local INI controls additional Python dependencies used when provisioning both the native virtual environment and generated Docker images.
 
 Use it to add new packages, pin specific versions, and override packages collected from Odoo or addon directory `requirements.txt` files.
 
@@ -492,6 +497,18 @@ requirements_ignore =
 
 In this example, `odoo-compose` installs `psycopg2-binary==2.9.9` and skips `psycopg2` when collecting repository requirements.
 
+After changing dependency settings, reapply the base INI (and any local layers)
+from `workspace/` and rebuild dependencies:
+
+```bash
+# Docker
+odoo-compose docker setup odoo-project-base.ini --sync
+odoo-compose docker up --build
+
+# Native (stop Odoo first)
+odoo-compose venv setup odoo-project-base.ini --sync --create-venv
+```
+
 ---
 
 ## 4. Creating portable workspace bundles
@@ -514,7 +531,7 @@ Those machine-specific outputs are recreated on the target machine.
 
 ### 4.1. Create a bundle on the build machine
 
-On an internet-connected build machine, sync the sources, build the wheelhouse, and create the bundle in one command:
+On an internet-connected build machine, from the provisioned `workspace/`, sync the sources, build the wheelhouse, and create the bundle in one command using its effective configuration:
 
 ```bash
 odoo-compose venv setup --sync --create-venv --create-bundle
@@ -571,7 +588,7 @@ The import operation:
 
 ### 4.3. Manual wheelhouse workflow
 
-The existing manual workflow remains available. After preparing a complete workspace on the build machine, copy the whole workspace and run this command from the copied root:
+The existing manual workflow remains available. After preparing a complete workspace on the build machine, copy the whole project (including its ignored workspace files and sibling local addon directories) and run this command from the copied workspace root:
 
 ```bash
 odoo-compose venv setup --create-venv-from-wheelhouse
@@ -713,7 +730,7 @@ my-project/
 ├── addons/                  # Custom addon sources
 ├── third-party/             # Vendored external addon sources
 ├── workspace/
-│   ├── odoo-project.ini     # Workspace definition
+│   ├── odoo-project-base.ini # Shared configuration
 │   └── neutralize/          # Project-specific neutralization SQL scripts
 ├── .gitignore
 └── README.md
@@ -727,7 +744,7 @@ sources, create a virtualenv, or start services.
 
 Existing directories are allowed, but initialization fails before writing if any of the generated files already exist. Existing files are never overwritten.
 
-Review the generated INI and follow the project's README to provision the workspace.
+Review the generated base INI and follow the project's README to provision the workspace. See [Recommended project layout](#recommended-project-layout) for the configuration convention.
 
 **Usage**
 
@@ -756,19 +773,19 @@ odoo-compose docker init [DIRECTORY] [--odoo-version VERSION]
 # Docker workflow:
 odoo-compose docker init my_odoo20_project --odoo-version 20.0
 cd my_odoo20_project/workspace
-odoo-compose docker setup --sync
+odoo-compose docker setup odoo-project-base.ini --sync
 odoo-compose docker up --build
 
-# Native workflow:
+# Native workflow (from the original directory):
 odoo-compose venv init my_odoo19_project --odoo-version 19.0
 cd my_odoo19_project/workspace
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup odoo-project-base.ini --sync --create-venv
 odoo-compose venv run
 ```
 
 ### `setup`
 
-Create or update an Odoo workspace. When no project file exists, `setup` creates the default `ROOT/odoo-project.ini`; otherwise it reuses the existing configuration.
+Create or update an Odoo workspace. With an explicit INI source, `setup` materializes the effective configuration in `ROOT/odoo-project.ini` for both workflows. Without an explicit source, it uses the existing `ROOT/odoo-project.ini` or creates the default if missing, warning when other INI files exist in ROOT. Source layers are not automatically reloaded.
 
 **Usage**
 
@@ -781,7 +798,7 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 
 <dl class="cli-reference">
 <dt><code>ROOT|INI</code></dt>
-<dd><p>Optional workspace directory, existing local project INI file, Git-based INI source, or URL. A directory is created if needed; an existing INI is preserved. When omitted, the current directory is the workspace root.
+<dd><p>Optional workspace directory, existing local project INI file, Git-based INI source, or URL. A directory is created if needed; an explicitly selected local INI outside the effective configuration path is preserved. When omitted, the current directory is the workspace root unless overridden.
 <br><br>Git source syntax: `git+REPO_URL//PATH/TO/PROJECT.ini?ref=REF`.
 </p></dd>
 
@@ -1510,7 +1527,7 @@ The following sections are supported:
 
 ### General rules
 
-- The project file can have any filename when passed explicitly as an existing file. When no explicit INI is provided, `setup` uses `ROOT/odoo-project.ini` or creates it from the default template if missing. Remote INI sources and merged include layers are materialized as `ROOT/odoo-project.ini`.
+- The project file can have any filename when passed explicitly as an existing file. Both workflows materialize explicit local and remote INI sources and merged include layers as `ROOT/odoo-project.ini`. Without an explicit source, `setup` uses that file or creates the default if missing (warning if other INI files exist directly in ROOT). No alternate INI is automatically selected. See [Configuration layers](#configuration-layers).
 - INI interpolation is supported, so values such as `${odoo:version}` can be reused across sections.
 - Use `\${section:key}` for a literal `${section:key}`.
 - Multiple INI layers can be composed with `-i/--include`. Later layers override earlier layers; multi-line values are replaced as whole option values, not appended.

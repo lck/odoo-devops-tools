@@ -74,6 +74,102 @@ class IniConfiguration(WorkspaceTest):
 
 class IniSourceTests(WorkspaceTest):
 
+    def test_setup_materializes_local_source_and_reuses_effective_ini(self):
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                workspace = self.root / workflow
+                workspace.mkdir()
+                base = workspace / "odoo-project-base.ini"
+                base.write_text(DEFAULT_INI + "[config]\ndb_name = base_db\nhttp_port = 8071\n", encoding="utf-8")
+                original = base.read_bytes()
+                effective = workspace / "odoo-project.ini"
+                output = ok(cli(workflow, "setup", base.name, cwd=workspace))
+                self.assertIn(f"Loading project configuration: {base.resolve()}", output)
+                self.assertIn(f"Saved effective configuration: {effective.resolve()}", output)
+                self.assertIn(f"Effective configuration: {effective.resolve()}", output)
+                self.assertIn(f"layer #1: {base.resolve()}", output)
+                self.assertNotIn("other INI files exist", output)
+                self.assertEqual(original, base.read_bytes())
+                self.assertEqual(original, effective.read_bytes())
+                if workflow == "docker":
+                    self.assertIn('"8071:8069"', (workspace / "compose.yaml").read_text(encoding="utf-8"))
+                else:
+                    self.assertIn("http_port = 8071", (workspace / "odoo-configs/odoo-server.conf").read_text(encoding="utf-8"))
+
+                local = workspace / "odoo-project-local.ini"
+                local.write_text("[config]\ndb_name = local_db\n", encoding="utf-8")
+                extra = workspace / "extra.ini"
+                extra.write_text("[config]\nhttp_port = 8072\n", encoding="utf-8")
+                local_original = local.read_bytes()
+                extra_original = extra.read_bytes()
+                output = ok(cli(workflow, "setup", base.name, "-i", local.name, "-i", extra.name, cwd=workspace))
+                labels = [f"Loading project configuration: {base.resolve()}",
+                          f"Including configuration: {local.resolve()}",
+                          f"Including configuration: {extra.resolve()}",
+                          f"Saved effective configuration: {effective.resolve()}"]
+                self.assertEqual(sorted(output.index(label) for label in labels),
+                                 [output.index(label) for label in labels])
+                for index, path in enumerate((base, local, extra), start=1):
+                    self.assertIn(f"layer #{index}: {path.resolve()}", output)
+                self.assertEqual(original, base.read_bytes())
+                self.assertEqual(local_original, local.read_bytes())
+                self.assertEqual(extra_original, extra.read_bytes())
+                self.assertIn("db_name = local_db", effective.read_text(encoding="utf-8"))
+                self.assertIn("http_port = 8072", effective.read_text(encoding="utf-8"))
+                before = effective.read_bytes()
+                local.write_text("[config]\ndb_name = changed_db\n", encoding="utf-8")
+                output = ok(cli(workflow, "setup", cwd=workspace))
+                self.assertIn(f"Using existing workspace configuration: {effective.resolve()}", output)
+                self.assertIn(f"layer #1: {effective.resolve()}", output)
+                self.assertNotIn("Including configuration:", output)
+                self.assertNotIn("Saved effective configuration:", output)
+                self.assertNotIn("other INI files exist", output)
+                self.assertEqual(before, effective.read_bytes())
+                # Explicitly reapplying layers refreshes changes; omitting a layer removes its overrides.
+                ok(cli(workflow, "setup", base.name, "-i", local.name, cwd=workspace))
+                self.assertIn("db_name = changed_db", effective.read_text(encoding="utf-8"))
+                self.assertIn("http_port = 8071", effective.read_text(encoding="utf-8"))
+                ok(cli(workflow, "setup", base.name, cwd=workspace))
+                self.assertIn("db_name = base_db", effective.read_text(encoding="utf-8"))
+                self.assertEqual(original, base.read_bytes())
+
+    def test_setup_warns_only_when_creating_default_with_other_ini_files(self):
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                workspace = self.root / workflow
+                workspace.mkdir()
+                # No warning for nested INIs or directories with an INI suffix.
+                (workspace / "directory.ini").mkdir()
+                (workspace / "directory.ini/nested.ini").write_text(DEFAULT_INI, encoding="utf-8")
+                output = ok(cli(workflow, "setup", "--root", workspace, "--no-provisioning-log"))
+                self.assertIn("No project configuration specified.", output)
+                self.assertIn("Creating default workspace configuration:", output)
+                self.assertNotIn("other INI files exist", output)
+                effective = workspace / "odoo-project.ini"
+                effective.unlink()
+                for name in ("z-local.INI", "a-base.ini"):
+                    (workspace / name).write_text(DEFAULT_INI + "[config]\ndb_name = ignored_db\n", encoding="utf-8")
+                output = ok(cli(workflow, "setup", "--root", workspace, "--no-provisioning-log"))
+                self.assertIn("No odoo-project.ini found, but other INI files exist:\n  a-base.ini\n  z-local.INI", output)
+                self.assertIn("To use another project configuration, specify its path explicitly.", output)
+                self.assertNotIn("nested.ini", output)
+                self.assertNotIn("directory.ini", output)
+                self.assertNotIn("ignored_db", effective.read_text(encoding="utf-8"))
+                output = ok(cli(workflow, "setup", "--root", workspace, "--no-provisioning-log"))
+                self.assertNotIn("other INI files exist", output)
+
+    def test_explicit_invalid_source_does_not_replace_effective_ini(self):
+        effective = self.project(DEFAULT_INI + "[config]\ndb_name = good_db\n")
+        before = effective.read_bytes()
+        base = self.ws / "bad.ini"
+        base.write_text(DEFAULT_INI + "[docker]\nrestart = invalid\n", encoding="utf-8")
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                output = fails(cli(workflow, "setup", base.name, cwd=self.ws))
+                self.assertIn(f"Loading project configuration: {base.resolve()}", output)
+                self.assertNotIn("Saved effective configuration:", output)
+                self.assertEqual(before, effective.read_bytes())
+
     def test_layers_apply_in_order_then_cli_overrides(self):
         base = self.root / "base.ini"
         base.write_text(DEFAULT_INI + "[config]\ndb_name = base_db\n[docker]\nrestart = unless-stopped\n")
