@@ -263,6 +263,32 @@ class IniSourceTests(WorkspaceTest):
                 self.assertNotIn("Saved effective configuration:", output)
                 self.assertEqual(before, effective.read_bytes())
 
+    def test_invalid_include_leaves_effective_ini_unchanged(self):
+        effective = self.project(DEFAULT_INI + "[config]\ndb_name = good_db\n")
+        before = effective.read_bytes()
+        local = self.root / "local.ini"
+        local.write_text("[docker]\nrestart = invalid\n", encoding="utf-8")
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                fails(cli(workflow, "setup", self.ws, "-i", local))
+                self.assertEqual(effective.read_bytes(), before)
+                ok(cli(workflow, "setup", self.ws, "-i", local, "-S", "docker:restart=no"))
+                effective.write_bytes(before)
+                local.write_text("[vars]\nlabel = local\n", encoding="utf-8")
+                fails(cli(workflow, "setup", self.ws, "-i", local, "-S", "docker:restart=invalid"))
+                self.assertEqual(effective.read_bytes(), before)
+                local.write_text("[docker]\nrestart = invalid\n", encoding="utf-8")
+
+    def test_invalid_effective_ini_reports_cli_error(self):
+        self.project(DEFAULT_INI + "[workspace]\nroot = workspace\n", where=self.root)
+        (self.ws / "odoo-project.ini").write_text("invalid INI\n", encoding="utf-8")
+        for workflow in ("docker", "venv"):
+            for args in ((), ("-r", self.ws)):
+                with self.subTest(workflow=workflow, args=args):
+                    output = fails(cli(workflow, "status", *args, cwd=self.root),
+                                   "Failed to read project configuration:")
+                    self.assertNotIn("Traceback", output)
+
     def test_layers_apply_in_order_then_cli_overrides(self):
         base = self.root / "base.ini"
         base.write_text(DEFAULT_INI + "[config]\ndb_name = base_db\n[docker]\nrestart = unless-stopped\n")

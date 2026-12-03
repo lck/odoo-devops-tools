@@ -35,6 +35,24 @@ class CLIContract(WorkspaceTest):
         self.assertIn("--all", ok(cli("venv", "update", "--help")))
         self.assertIn("--create-venv", ok(run(sys.executable, "-S", str(Path(__file__).resolve().parents[1] / "odoo_devops_tools/odoo_compose.py"), "venv", "setup", "--help")))
 
+    def test_workspace_argument_help_is_consistent(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        for workflow in ("docker", "venv"):
+            for action in ("setup", "up", "down", "status", "run", "shell", "update", "test", "neutralize",
+                           "backup-db", "restore-db", "backup-filestore", "restore-filestore", "restic",
+                           "backup-filestore-restic", "restore-filestore-restic"):
+                with self.subTest(workflow=workflow, action=action):
+                    help_text = ok(cli(workflow, action, "--help"))
+                    self.assertRegex(help_text, r"-r(?: ROOT)?, --root ROOT")
+                    self.assertIn("[workspace] root", " ".join(help_text.split()))
+                    section = readme.split(f"### `{action}`\n", 1)[1].split("\n### ", 1)[0]
+                    self.assertIn("<code>--root</code>", section)
+                    if action in ("setup", "up", "down", "status", "run", "shell", "update", "test", "neutralize"):
+                        self.assertIn("[ROOT|INI]", help_text)
+                        self.assertIn("<dt><code>ROOT|INI</code></dt>", section)
+                    else:
+                        self.assertNotIn("ROOT|INI", help_text)
+
     def test_workspace_root_and_explicit_ini(self):
         base = self.project(where=self.root)
         path = self.root / "new"

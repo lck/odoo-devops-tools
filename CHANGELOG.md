@@ -4,17 +4,27 @@
 
 ### Added
 
-- Support multiple neutralization script directories.
-- Support declarative workspace roots via `[workspace] root`.
+- Support multiple ordered neutralization script directories.
+- Support declarative workspace roots via `[workspace] root` and the `-r` alias for `--root`.
+- Support `--set` and `--extra-var` in `init`.
 
 ### Changed
 
-- Improved development workflow with a unified project layout, layered INI configuration, and clearer logging.
-- Support `--set` and `--extra-var` in `init`.
+- Separate project sources from the generated workspace, with layered INI configuration and clearer logging.
+- Require an existing or explicit project INI for `setup`; use `init` to generate the default project configuration.
 
 ### Removed
 
-- Remove `--odoo-version` from `init`
+- Remove `init --odoo-version` in favor of `--set odoo:version=...`.
+
+### Fixed
+
+- Reset restored database identity using PostgreSQL without loading Odoo.
+- Validate merged INI layers before replacing the effective configuration.
+
+### Documentation
+
+- Unify addon source examples, the recommended development workflow, and workspace selection.
 
 ## 1.27.5 (2026-12-01)
 
