@@ -92,6 +92,69 @@ class IniConfiguration(WorkspaceTest):
 
 class IniSourceTests(WorkspaceTest):
 
+    def test_declared_workspace_root_and_effective_runtime_configuration(self):
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                project = self.root / workflow
+                project.mkdir()
+                source = self.project(DEFAULT_INI + "[workspace]\nroot = work\n[vars]\nlabel = base\n"
+                                      "[neutralize]\npaths = ../neutralize\n", where=project)
+                original = source.read_bytes()
+                local = project / "local.ini"
+                local.write_text("[workspace]\nroot = wrong\n[vars]\nlabel = local\n", encoding="utf-8")
+                scripts = project / "neutralize"
+                scripts.mkdir()
+                (scripts / "01.sql").write_text("SELECT ${vars:label};", encoding="utf-8")
+                workspace = project / "work"
+                effective = workspace / "odoo-project.ini"
+                fails(cli(workflow, "neutralize", "--dry-run", cwd=project), "workspace ROOT does not exist")
+                self.assertFalse(workspace.exists())
+                output = ok(cli(workflow, "setup", "-i", local.name, cwd=project))
+                self.assertIn(f"Workspace ROOT: {workspace.resolve()} (from [workspace] root)", output)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertFalse((project / "wrong").exists())
+                self.assertNotIn("[workspace]", effective.read_text(encoding="utf-8"))
+                self.assertIn("label = local", effective.read_text(encoding="utf-8"))
+                with effective.open("a", encoding="utf-8") as f:
+                    f.write("\n[workspace]\nroot = wrong-again\n")
+                for args in ((), (source,), (workspace,), ("-r", workspace)):
+                    output = ok(cli(workflow, "neutralize", *args, "--dry-run", cwd=project))
+                    self.assertIn(str(workspace.resolve()), output)
+                    preview = workspace / ".odt-env/neutralize-preview/01.sql"
+                    self.assertEqual(preview.read_text(encoding="utf-8"), "SELECT E'local';")
+                self.assertFalse((workspace / "wrong-again").exists())
+                self.assertTrue((workspace / ".odt-env/last-provisioning.json").is_file())
+                ok(cli(workflow, "setup", "--show-last-run", cwd=project))
+                other = project / "testing"
+                ok(cli(workflow, "setup", source, "-r", other, "-i", local, cwd=self.root))
+                self.assertTrue((other / "odoo-project.ini").is_file())
+                self.assertNotIn("[workspace]", (other / "odoo-project.ini").read_text(encoding="utf-8"))
+                ok(cli(workflow, "neutralize", source, "-r", other, "--dry-run", cwd=self.root))
+                self.assertEqual(source.read_bytes(), original)
+                fails(cli(workflow, "neutralize", workspace, "-r", other, "--dry-run"), "must refer to the same directory")
+                ok(cli(workflow, "setup", workspace, cwd=project))
+                self.assertIn("label = local", effective.read_text(encoding="utf-8"))
+                ok(cli(workflow, "setup", cwd=project))
+                self.assertIn("label = base", effective.read_text(encoding="utf-8"))
+                self.assertNotIn("[workspace]", effective.read_text(encoding="utf-8"))
+
+    def test_declared_workspace_root_same_file_and_absolute_path(self):
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                project = self.root / workflow
+                project.mkdir()
+                source = self.project(DEFAULT_INI + "[workspace]\nroot = .\n[config]\ndb_name = test_db\n", where=project)
+                local = project / "local.ini"
+                local.write_text("[workspace]\nroot = ignored\n[config]\nhttp_port = 8072\n", encoding="utf-8")
+                ok(cli(workflow, "setup", "-i", local.name, cwd=project))
+                self.assertEqual(odt._read_ini(source).get("workspace", "root"), ".")
+                self.assertFalse((project / "ignored").exists())
+                absolute = self.root / (workflow + "-absolute")
+                source.write_text(DEFAULT_INI + f"[workspace]\nroot = {absolute.as_posix()}\n", encoding="utf-8")
+                ok(cli(workflow, "setup", source, cwd=self.ws))
+                self.assertTrue((absolute / "odoo-project.ini").is_file())
+                self.assertNotIn("[workspace]", (absolute / "odoo-project.ini").read_text(encoding="utf-8"))
+
     def test_setup_materializes_local_source_and_reuses_effective_ini(self):
         for workflow in ("docker", "venv"):
             with self.subTest(workflow=workflow):

@@ -54,7 +54,7 @@ class CLIContract(WorkspaceTest):
     def test_init_creates_project_template_for_both_workflows(self):
         expected = {
             ".gitignore", "README.md", "addons/.gitkeep", "third-party/.gitkeep",
-            "odoo-project-base.ini", "neutralize/.gitkeep",
+            "odoo-project.ini", "neutralize/.gitkeep",
         }
         for workflow in ("venv", "docker"):
             with self.subTest(workflow=workflow):
@@ -62,8 +62,9 @@ class CLIContract(WorkspaceTest):
                 ok(cli(workflow, "init", project, "--set", "odoo:version=18.0"))
                 self.assertEqual(expected, {p.relative_to(project).as_posix()
                                             for p in project.rglob("*") if p.is_file()})
-                ini = (project / "odoo-project-base.ini").read_text(encoding="utf-8")
+                ini = (project / "odoo-project.ini").read_text(encoding="utf-8")
                 self.assertIn("version = 18.0", ini)
+                self.assertIn("[workspace]\nroot = workspace", ini)
                 self.assertIn("path = ../addons", ini)
                 self.assertEqual("db_host = 127.0.0.1" in ini, workflow == "venv")
                 readme = (project / "README.md").read_text(encoding="utf-8")
@@ -79,10 +80,10 @@ class CLIContract(WorkspaceTest):
                 self.assertFalse((project / ".git").exists())
                 # The generated base INI and external addon path are usable by setup.
                 workspace = project / "workspace"
-                base = project / "odoo-project-base.ini"
+                base = project / "odoo-project.ini"
                 original = base.read_bytes()
-                self.assertIn(f"odoo-compose {workflow} setup odoo-project-base.ini -r workspace --sync", readme)
-                self.assertIn(f"odoo-compose {workflow} setup odoo-project-base.ini -i odoo-project-local.ini -r workspace --sync", readme)
+                self.assertIn(f"odoo-compose {workflow} setup --sync", readme)
+                self.assertIn(f"odoo-compose {workflow} setup -i odoo-project-local.ini --sync", readme)
                 gitignore = (project / ".gitignore").read_text(encoding="utf-8")
                 self.assertIn("/odoo-project-local.ini\n/workspace/", gitignore)
                 self.assertNotIn("!/workspace/odoo-project.ini", gitignore)
@@ -90,19 +91,20 @@ class CLIContract(WorkspaceTest):
                 self.assertFalse(workspace.exists())
                 self.assertIn("paths = ../neutralize", ini)
                 self.assertFalse((workspace / "odoo-project.ini").exists())
-                ok(cli(workflow, "setup", base.name, "-r", workspace, "--no-provisioning-log", cwd=project))
+                ok(cli(workflow, "setup", "--no-provisioning-log", cwd=project))
                 self.assertTrue((workspace / "odoo-project.ini").is_file())
+                self.assertNotIn("[workspace]", (workspace / "odoo-project.ini").read_text(encoding="utf-8"))
                 self.assertEqual(original, base.read_bytes())
 
     def test_init_current_directory_and_defaults(self):
         ok(cli("venv", "init", cwd=self.ws))
         self.assertTrue((self.ws / "README.md").read_text(encoding="utf-8").startswith("# Odoo Project\n"))
-        self.assertIn("version = 19.0", (self.ws / "odoo-project-base.ini").read_text(encoding="utf-8"))
+        self.assertIn("version = 19.0", (self.ws / "odoo-project.ini").read_text(encoding="utf-8"))
 
     def test_init_refuses_collisions_before_writing(self):
         project = self.root / "existing"
         (project / "workspace").mkdir(parents=True)
-        ini = project / "odoo-project-base.ini"
+        ini = project / "odoo-project.ini"
         ini.write_text("existing config", encoding="utf-8")
         fails(cli("venv", "init", project), "already exists")
         self.assertEqual(ini.read_text(encoding="utf-8"), "existing config")
@@ -156,7 +158,7 @@ class CLIContract(WorkspaceTest):
                        "-S", "config:http_port=8070", "--set", "config:http_port=8071",
                        "-S", "neutralize:paths=../neutralize/common\n../neutralize/testing"))
                 workspace = project / "workspace"
-                base = project / "odoo-project-base.ini"
+                base = project / "odoo-project.ini"
                 original = base.read_bytes()
                 cp = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
                 cp.read(base, encoding="utf-8")
@@ -170,7 +172,7 @@ class CLIContract(WorkspaceTest):
                 self.assertIn(b"# Optional: use your own Git mirror", original)
                 self.assertIn("18.0", (project / "README.md").read_text(encoding="utf-8"))
                 self.assertFalse((workspace / "odoo-project.ini").exists())
-                ok(cli(workflow, "setup", base.name, "-r", workspace, "--no-provisioning-log", cwd=project))
+                ok(cli(workflow, "setup", "--no-provisioning-log", cwd=project))
                 self.assertEqual(base.read_bytes(), original)
                 cp.read(workspace / "odoo-project.ini", encoding="utf-8")
                 self.assertEqual(cp.get("config", "db_name"), "odoo_dev")

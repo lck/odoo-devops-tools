@@ -5,6 +5,7 @@
 ### Added
 
 - Support multiple neutralization script directories.
+- Support declarative workspace roots via `[workspace] root`.
 
 ### Changed
 
