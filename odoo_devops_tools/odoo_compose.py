@@ -5626,7 +5626,7 @@ The virtual environment is recreated only when explicitly requested.
 
 Examples:
   odoo-compose venv setup odoo-project-base.ini -r workspace --sync --create-venv
-  odoo-compose venv setup -r workspace --sync --create-venv
+  odoo-compose venv setup workspace --sync --create-venv
   odoo-compose venv setup base.ini -i addons.ini --sync --create-venv
   odoo-compose venv setup --create-from-bundle ./workspace-bundle.zip --root ./restored
 """
@@ -5638,9 +5638,9 @@ Examples:
         epilog=epilog,
     )
     parser.add_argument(
-        "ini", nargs="?", metavar="INI",
-        help=("Local INI file, git+REPO_URL//PATH.ini?ref=REF source, or remote INI URL. "
-              "Defaults to an existing ROOT/odoo-project.ini."),
+        "ini", nargs="?", metavar="ROOT|INI",
+        help=("Existing workspace directory, local INI file, git+REPO_URL//PATH.ini?ref=REF source, "
+              "or remote INI URL. A directory or omitted argument uses an existing ROOT/odoo-project.ini."),
     )
     parser.add_argument(
         "-i", "--include", dest="include_inis", action="append", default=[], metavar="INI",
@@ -5652,7 +5652,7 @@ Examples:
         default=None,
         help=(
             "Override workspace ROOT directory. "
-            "Defaults to the local INI directory or current directory without a local INI. "
+            "Defaults to the positional workspace, local INI directory, or current directory. "
             "Created if needed when provisioning from an explicit INI or bundle."
         ),
     )
@@ -5826,15 +5826,33 @@ def _show_last_run(root: Path) -> None:
         sys.stdout.write("\n")
 
 
+def _positional_workspace_root(
+        parser: argparse.ArgumentParser, raw_ini: Optional[str], raw_root: Optional[str],
+) -> Optional[Path]:
+    """Recognize a local workspace directory without treating INI sources as directories."""
+    if not raw_ini or _match_git_ini_prefix(raw_ini) is not None or raw_ini.lower().startswith(("http:", "https:")):
+        return None
+    candidate = Path(raw_ini).expanduser()
+    if not candidate.is_dir():
+        return None
+    root = candidate.resolve()
+    if raw_root and Path(raw_root).expanduser().resolve() != root:
+        parser.error("Positional workspace directory and --root must refer to the same directory.")
+    return root
+
+
 def _root_for_show_last_run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Path:
     """Resolve ROOT for --show-last-run without materializing or parsing project INI sources."""
     if getattr(args, "include_inis", None):
         parser.error(
             "--include/-i cannot be used together with --show-last-run; "
-            "use --root or a local positional INI path."
+            "use --root, a positional workspace directory or a local INI path."
         )
 
     raw_ini = (args.ini or "").strip()
+    positional_root = _positional_workspace_root(parser, raw_ini, args.root)
+    if positional_root is not None:
+        return positional_root
     ini_path = None
     if raw_ini:
         git_ini_source, url_ini_source = _parse_remote_ini_sources(parser, raw_ini)
@@ -5862,8 +5880,9 @@ def _root_for_show_last_run(parser: argparse.ArgumentParser, args: argparse.Name
 def _existing_workspace(parser: argparse.ArgumentParser, opts: argparse.Namespace) -> tuple[Path, Path]:
     """Select an existing workspace and its local project definition."""
     raw_ini = getattr(opts, "ini", None)
-    ini = _resolve_local_ini_path(parser, raw_ini) if raw_ini else None
-    root = Path(opts.root).expanduser().resolve() if opts.root else (ini.parent if ini else Path.cwd().resolve())
+    positional_root = _positional_workspace_root(parser, raw_ini, opts.root)
+    ini = _resolve_local_ini_path(parser, raw_ini) if raw_ini and positional_root is None else None
+    root = positional_root or (Path(opts.root).expanduser().resolve() if opts.root else (ini.parent if ini else Path.cwd().resolve()))
     if not root.is_dir():
         parser.error(f"workspace ROOT does not exist: {root}")
     ini = ini or root / _DEFAULT_PROJECT_INI_NAME
@@ -5945,8 +5964,8 @@ def _build_neutralize_parser(prog: str) -> argparse.ArgumentParser:
         prog=f"{prog} neutralize",
         description="Neutralize an existing workspace database or preview interpolated workspace SQL.",
     )
-    parser.add_argument("ini", nargs="?", metavar="INI", help="Local project INI (default: ROOT/odoo-project.ini).")
-    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: INI directory or current directory).")
+    parser.add_argument("ini", nargs="?", metavar="ROOT|INI", help="Workspace directory or local project INI (default: ROOT/odoo-project.ini).")
+    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: positional workspace, INI directory or current directory).")
     parser.add_argument(
         "--dry-run", nargs="?", const="", default=None, metavar="OUTPUT_DIR",
         help="Only save interpolated custom SQL to OUTPUT_DIR; default: .odt-env/neutralize-preview.",
@@ -6500,15 +6519,15 @@ def _build_odoo_parser(action: str, prog: str) -> argparse.ArgumentParser:
         "update": "Update installed Odoo modules using click-odoo-update.",
         "test": "Run Odoo tests (--test-enable --stop-after-init).",
     }
-    epilog = "Specify INI first, if used. Additional options are forwarded to Odoo; use -- for conflicting options."
+    epilog = "Specify ROOT or INI first, if used. Additional options are forwarded to Odoo; use -- for conflicting options."
     if action == "update":
-        epilog = "Specify INI first, if used. Additional options are forwarded to click-odoo-update; use -- for conflicting options."
+        epilog = "Specify ROOT or INI first, if used. Additional options are forwarded to click-odoo-update; use -- for conflicting options."
     parser = argparse.ArgumentParser(
         prog=f"{prog} {action}", description=descriptions[action],
         epilog=epilog,
     )
-    parser.add_argument("ini", nargs="?", metavar="INI", help="Local project INI (default: ROOT/odoo-project.ini).")
-    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: INI directory or current directory).")
+    parser.add_argument("ini", nargs="?", metavar="ROOT|INI", help="Workspace directory or local project INI (default: ROOT/odoo-project.ini).")
+    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: positional workspace, INI directory or current directory).")
     if action == "update":
         parser.add_argument("--all", action="store_true", help="Update all installed modules.")
     return parser
@@ -6575,7 +6594,7 @@ def _build_native_odoo_command(
 def _run_odoo_cli(target: str, action: str, args: list[str], prog: str) -> int:
     """Run an Odoo operation directly, preserving its terminal and exit status."""
     parser = _build_odoo_parser(action, prog)
-    # The optional INI precedes forwarded Odoo arguments. An empty placeholder
+    # The optional ROOT or INI precedes forwarded Odoo arguments. An empty placeholder
     # prevents argparse from consuming the value of an unknown Odoo option.
     opts, passthrough = parser.parse_known_args(args if args and not args[0].startswith("-") else ["", *args])
     if passthrough and passthrough[0] == "--":
@@ -6608,8 +6627,8 @@ def _build_lifecycle_parser(action: str, prog: str, target: str) -> argparse.Arg
         "status": "Show the current workspace runtime status without changing anything.",
     }
     parser = argparse.ArgumentParser(prog=f"{prog} {action}", description=descriptions[action])
-    parser.add_argument("ini", nargs="?", metavar="INI", help="Local project INI (default: ROOT/odoo-project.ini).")
-    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: INI directory or current directory).")
+    parser.add_argument("ini", nargs="?", metavar="ROOT|INI", help="Workspace directory or local project INI (default: ROOT/odoo-project.ini).")
+    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: positional workspace, INI directory or current directory).")
     if action == "up" and target == "docker":
         parser.add_argument("--build", action="store_true", help="Build the Docker image before starting services.")
         parser.add_argument("--recreate", action="store_true", help="Force recreation of the Odoo container only.")
@@ -7653,9 +7672,10 @@ def _prepare_setup_source(
     root_override: Optional[Path] = None
     include_inis = [item for item in (getattr(args, 'include_inis', []) or []) if (item or "").strip()]
     raw_ini = (args.ini or "").strip()
-    implicit_ini = not raw_ini
+    positional_root = _positional_workspace_root(parser, raw_ini, args.root)
+    implicit_ini = not raw_ini or positional_root is not None
     if implicit_ini:
-        root_override = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+        root_override = positional_root or (Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve())
         default_ini_path = root_override / _DEFAULT_PROJECT_INI_NAME
         if not default_ini_path.is_file():
             parser.error(f"Project configuration not found: {default_ini_path}. Specify an INI source explicitly.")
@@ -7915,7 +7935,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
     if create_from_bundle_raw:
         conflicting_options: list[str] = []
         if (args.ini or "").strip():
-            conflicting_options.append("INI")
+            conflicting_options.append("ROOT|INI")
         if getattr(args, 'include_inis', None):
             conflicting_options.append("--include")
         if args.sync or args.all or args.odoo or args.addons:

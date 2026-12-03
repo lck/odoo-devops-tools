@@ -162,10 +162,13 @@ class IniSourceTests(WorkspaceTest):
                 missing = f"Project configuration not found: {effective.resolve()}"
                 fails(cli(workflow, "setup", "-r", workspace, "--sync"), missing)
                 fails(cli(workflow, "setup", cwd=workspace), missing)
+                fails(cli(workflow, "setup", workspace, "--sync"), missing)
+                fails(cli(workflow, "setup", workspace, "-i", base), missing)
                 fails(cli(workflow, "setup", "-i", base, "-r", workspace), missing)
                 self.assertEqual(list(workspace.iterdir()), [base])
                 absent = workspace / "missing"
                 fails(cli(workflow, "setup", "-r", absent), "Project configuration not found:")
+                fails(cli(workflow, "setup", absent), "INI file does not exist:")
                 self.assertFalse(absent.exists())
                 ok(cli(workflow, "setup", base, "-r", workspace))
                 before = effective.read_bytes()
@@ -173,11 +176,15 @@ class IniSourceTests(WorkspaceTest):
                 self.assertIn(f"Using existing workspace configuration: {effective.resolve()}", output)
                 self.assertNotIn("Saved effective configuration:", output)
                 self.assertEqual(before, effective.read_bytes())
-                ok(cli(workflow, "setup", "-r", workspace, "-S", "config:db_name=override_db"))
+                output = ok(cli(workflow, "setup", workspace))
+                self.assertIn(f"Using existing workspace configuration: {effective.resolve()}", output)
+                self.assertNotIn("Saved effective configuration:", output)
+                self.assertEqual(before, effective.read_bytes())
+                ok(cli(workflow, "setup", workspace, "-S", "config:db_name=override_db"))
                 self.assertIn("db_name = override_db", effective.read_text(encoding="utf-8"))
                 extra = workspace / "extra.ini"
                 extra.write_text("[config]\nhttp_port = 8072\n", encoding="utf-8")
-                ok(cli(workflow, "setup", "-r", workspace, "-i", extra))
+                ok(cli(workflow, "setup", workspace, "-i", extra))
                 self.assertIn("http_port = 8072", effective.read_text(encoding="utf-8"))
                 self.assertIn("db_name = override_db", effective.read_text(encoding="utf-8"))
 
@@ -307,6 +314,7 @@ class IniSourceTests(WorkspaceTest):
         self.assertEqual(__import__("json").loads(state.read_text())["status"], "success")
         output = ok(self.invoke("venv", "setup", "--show-last-run"))
         self.assertIn("success", output)
+        self.assertIn(state.read_text(encoding="utf-8"), ok(cli("venv", "setup", self.ws, "--show-last-run")))
 
 
 @pytest.mark.parametrize("option,expected", [("", "."), ("subdirectory = .\n", "."),

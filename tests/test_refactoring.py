@@ -32,7 +32,8 @@ def test_main_does_not_mutate_argv(capsys):
 
 
 @pytest.mark.parametrize("workflow", ["docker", "venv"])
-def test_runtime_ini_and_root_select_same_workspace(tmp_path, monkeypatch, workflow):
+@pytest.mark.parametrize("action", ["run", "shell", "update", "test"])
+def test_runtime_ini_and_root_select_same_workspace(tmp_path, monkeypatch, workflow, action):
     root = tmp_path / "workspace"
     root.mkdir()
     project(root, "[config]\ndb_name = demo\n")
@@ -41,15 +42,32 @@ def test_runtime_ini_and_root_select_same_workspace(tmp_path, monkeypatch, workf
     with patch.object(odt, builder_name, return_value=["odoo"]) as builder, \
             patch.object(odt.subprocess, "run") as execute:
         execute.return_value.returncode = 0
-        for args in (["workspace/odoo-project.ini"], ["-r", "workspace"], ["--root", "workspace"]):
-            assert odt._run_odoo_cli(workflow, "run", [*args, "-i", "base"], "odoo-compose") == 0
+        for args in (["workspace"], ["workspace/odoo-project.ini"], ["-r", "workspace"], ["--root", "workspace"], ["workspace", "-r", "workspace"]):
+            assert odt._run_odoo_cli(workflow, action, [*args, "-i", "base"], "odoo-compose") == 0
             assert builder.call_args.args[-1] == ["-i", "base"]
             assert execute.call_args.kwargs["cwd"] == root.resolve()
-        assert odt._run_odoo_cli(workflow, "run", ["-r", "workspace", "--", "-r", "dbuser"], "odoo-compose") == 0
+        assert odt._run_odoo_cli(workflow, action, ["-r", "workspace", "--", "-r", "dbuser"], "odoo-compose") == 0
         assert builder.call_args.args[-1] == ["-r", "dbuser"]
         with pytest.raises(SystemExit) as exc:
-            odt._run_odoo_cli(workflow, "run", ["workspace"], "odoo-compose")
+            odt._run_odoo_cli(workflow, action, ["workspace", "-r", "."], "odoo-compose")
         assert exc.value.code == 2
+        (root / "odoo-project.ini").unlink()
+        with pytest.raises(SystemExit) as exc:
+            odt._run_odoo_cli(workflow, action, ["workspace"], "odoo-compose")
+        assert exc.value.code == 2
+        assert execute.call_count == 6
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_lifecycle_selects_positional_workspace(tmp_path, monkeypatch, workflow):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root)
+    monkeypatch.chdir(tmp_path)
+    with patch.object(odt, f"_run_{'native' if workflow == 'venv' else 'docker'}_lifecycle", return_value=0) as run:
+        for action in ("up", "down", "status"):
+            assert odt._run_lifecycle_cli(workflow, action, ["workspace"], "odoo-compose") == 0
+            assert run.call_args.args[:3] == (action, root.resolve(), root.resolve() / "odoo-project.ini")
 
 
 def test_explicit_ini_keys_exclude_defaults():
@@ -244,7 +262,7 @@ def test_neutralize_multiple_directories(tmp_path, target, caplog):
     (common / "ignored.sql").mkdir()
     project(root, f"[config]\ndb_name = demo\n[vars]\nvalue = hello\n"
                   f"[neutralize]\npaths =\n    ../common scripts\n    {testing}\n")
-    args = ["--root", str(root)]
+    args = [str(root)]
     expected = ["SELECT E'hello';", "SELECT 2;", "SELECT 3;"]
     with caplog.at_level("INFO"), patch.object(odt.subprocess, "run") as run:
         assert odt._run_neutralize_cli(target, args + ["--dry-run"], "odoo-compose") == 0

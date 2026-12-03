@@ -40,7 +40,9 @@ class CLIContract(WorkspaceTest):
         path = self.root / "new"
         ok(cli("venv", "setup", base, "-r", path, "--no-provisioning-log"))
         self.assertTrue((path / "odoo-project.ini").exists())
-        fails(cli("venv", "setup", path), "INI path is not a file")
+        ok(cli("venv", "setup", path, "--no-provisioning-log"))
+        ok(cli("venv", "setup", path, "-r", path, "--no-provisioning-log"))
+        fails(cli("venv", "setup", path, "-r", self.ws), "must refer to the same directory")
         ok(cli("venv", "setup", "-r", path, "--no-provisioning-log"))
         fails(cli("venv", "setup", base, "--sync", "--sync-addons", "--root", path))
         fails(cli("venv", "setup", "--sync", "--create-from-bundle", "missing.zip", "--root", path))
