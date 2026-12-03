@@ -2,8 +2,10 @@
 
 import argparse
 import configparser
+import re
 import stat
 import sys
+import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
@@ -311,3 +313,64 @@ def test_neutralize_preview_cannot_write_into_source_directory(tmp_path):
         (tmp_path / name / "01.sql").write_text("SELECT 1;", encoding="utf-8")
     assert odt._run_neutralize_cli("docker", ["--root", str(tmp_path), "--dry-run", "testing"], "odoo-compose") == 1
     assert [p.name for p in (tmp_path / "testing").iterdir()] == ["01.sql"]
+
+
+@pytest.mark.parametrize("target,port", [("docker", 8069), ("venv", 8070)])
+@pytest.mark.parametrize("mode", [[], ["--copy"], ["--move"]])
+def test_restore_database_uses_only_postgres(tmp_path, target, port, mode):
+    project(tmp_path, "[config]\ndb_name = demo\nhttp_port = 8070\n")
+    dump = tmp_path / "backup.dump"
+    dump.write_bytes(b"mock dump")
+    args = ["-r", str(tmp_path), *mode, str(dump)]
+    with patch.object(odt.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        run.return_value.stdout = b""
+        assert odt._run_backup_restore_cli(target, "restore-db", args, "odoo-compose") == 0
+    calls = run.call_args_list
+    commands = [call.args[0] for call in calls]
+    assert len(commands) == (3 if mode == ["--move"] else 4)
+    assert "SELECT datname FROM pg_database" in commands[0]
+    assert any("createdb" in arg for arg in commands[1])
+    assert any("pg_restore" in arg for arg in commands[2])
+    if target == "docker":
+        assert all("exec" in cmd and "db" in cmd for cmd in commands)
+    assert not (tmp_path / "venv").exists()
+    assert not (tmp_path / "odoo-configs").exists()
+    assert not any("click-odoo" in arg for cmd in commands for arg in cmd)
+    if mode == ["--move"]:
+        assert all("input" not in call.kwargs for call in calls)
+        return
+    assert any("psql" in arg for arg in commands[3])
+    assert "ON_ERROR_STOP=1" in commands[3]
+    sql = calls[3].kwargs["input"].decode()
+    assert sql.startswith("BEGIN;\n") and sql.endswith("COMMIT;\n")
+    assert "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" in sql
+    assert uuid.UUID(re.search(r"'database.secret', '([^']+)'", sql)[1]).version == 4
+    assert uuid.UUID(re.search(r"'database.uuid', '([^']+)'", sql)[1]).version == 1
+    assert re.search(r"'database.create_date', '\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'", sql)
+    assert f"('web.base.url', 'http://localhost:{port}')" in sql
+    assert "('base.login_cooldown_after', '10')" in sql
+    assert "('base.login_cooldown_duration', '60')" in sql
+    assert "DELETE FROM ir_config_parameter WHERE key = 'database.enterprise_code'" in sql
+    assert "key = 'database.expiration_reason' AND value != 'demo'" in sql
+    assert "CURRENT_DATE + INTERVAL '2 month'" in sql
+    assert calls[3].kwargs["stderr"] == odt.subprocess.DEVNULL
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+@pytest.mark.parametrize("failed_step", ["pg_restore", "reset"])
+def test_restore_database_stops_on_error(tmp_path, target, failed_step, caplog):
+    project(tmp_path, "[config]\ndb_name = demo\n")
+    dump = tmp_path / "backup.dump"
+    dump.touch()
+
+    def execute(command, **kwargs):
+        failed = ("input" in kwargs if failed_step == "reset" else
+                  any("pg_restore" in arg for arg in command))
+        return odt.subprocess.CompletedProcess(command, 1 if failed else 0, stdout=b"")
+
+    with patch.object(odt.subprocess, "run", side_effect=execute) as run:
+        assert odt._run_backup_restore_cli(target, "restore-db", ["-r", str(tmp_path), str(dump)], "odoo-compose") == 1
+    assert run.call_count == (4 if failed_step == "reset" else 3)
+    if failed_step == "reset":
+        assert "database restored, but database identity SQL reset failed" in caplog.text

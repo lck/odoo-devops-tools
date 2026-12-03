@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -6303,15 +6304,15 @@ def _restore_database(
         env: Optional[dict[str, str]],
         opts: argparse.Namespace,
         source: Path,
+        cfg: ProjectConfig,
 ) -> int:
     exists = _workspace_db_exists(target, root, env, db_name)
     if exists and not opts.force:
         raise _WorkspaceOperationError(f"target database '{db_name}' already exists. Use --force to replace it.")
-    if target == "venv" and not opts.move:
-        click = _venv_executable(root / "venv", "click-odoo")
-        conf = root / "odoo-configs/odoo-server.conf"
-        if not click.is_file() or not conf.is_file():
-            raise _WorkspaceOperationError("--copy requires venv click-odoo and Odoo config")
+    if not opts.move:
+        # Docker publishes the configured host port, but Odoo listens on 8069 internally.
+        http_port = (_DEFAULT_DOCKER_HTTP_CONTAINER_PORT if target == "docker"
+                     else int(cfg.config.get("http_port") or 8069))
     _logger.info("Restoring database %s from %s", db_name, source)
     if exists:
         drop = _workspace_db_command(target, "dropdb", "--force", "--maintenance-db=postgres", db_name)
@@ -6321,29 +6322,32 @@ def _restore_database(
     with source.open("rb") as stream:
         _workspace_command(cmd, root, env=env, stdin=stream)
     if not opts.move:
-        identity = 'env["ir.config_parameter"].init(force=True)\n'.encode("utf-8")
-        if target == "docker":
-            cmd = _workspace_docker_command() + ["compose", "run", "--rm", "--no-deps", "-T",
-                "--entrypoint", "click-odoo", "odoo", "-c", "/etc/odoo/odoo.conf",
-                "-d", db_name, "--log-level=error"]
-        else:
-            cmd = [str(click), "-c", str(conf), "-d", db_name, "--log-level=error"]
+        _logger.info("Resetting database identity: %s", db_name)
+        # Match Odoo's ir.config_parameter.init(force=True) defaults without loading its registry.
+        created = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        reset_sql = f"""BEGIN;
+INSERT INTO ir_config_parameter (key, value) VALUES
+    ('database.secret', '{uuid.uuid4()}'),
+    ('database.uuid', '{uuid.uuid1()}'),
+    ('database.create_date', '{created}'),
+    ('web.base.url', 'http://localhost:{http_port}'),
+    ('base.login_cooldown_after', '10'),
+    ('base.login_cooldown_duration', '60')
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+DELETE FROM ir_config_parameter WHERE key = 'database.enterprise_code';
+UPDATE ir_config_parameter SET value = 'copy' WHERE key = 'database.expiration_reason' AND value != 'demo';
+UPDATE ir_config_parameter SET value = CURRENT_DATE + INTERVAL '2 month' WHERE key = 'database.expiration_date';
+COMMIT;
+""".encode("utf-8")
+        sql_cmd = _workspace_db_command(target, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", db_name)
+        # PostgreSQL errors can contain parameter values, including database.secret.
         try:
-            result = subprocess.run(cmd, cwd=root, env=env, input=identity, check=False)
+            result = subprocess.run(sql_cmd, cwd=root, env=env, input=reset_sql,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         except OSError as exc:
-            raise _WorkspaceOperationError("could not run database identity reset") from exc
+            raise _WorkspaceOperationError("database restored, but could not execute identity SQL reset") from exc
         if result.returncode:
-            raise _WorkspaceOperationError("database identity reset failed")
-        reset_sql = ("DELETE FROM ir_config_parameter WHERE key = 'database.enterprise_code';\n"
-            "UPDATE ir_config_parameter SET value = 'copy' WHERE key = 'database.expiration_reason' AND value != 'demo';\n"
-            "UPDATE ir_config_parameter SET value = CURRENT_DATE + INTERVAL '2 month' WHERE key = 'database.expiration_date';\n").encode("utf-8")
-        if target == "docker":
-            sql_cmd = _workspace_docker_command() + ["compose", "exec", "-T", "db", "psql", "-v", "ON_ERROR_STOP=1", "-U", "odoo", "-d", db_name]
-        else:
-            sql_cmd = [_workspace_postgres_command("psql"), "-X", "-v", "ON_ERROR_STOP=1", "-d", db_name]
-        result = subprocess.run(sql_cmd, cwd=root, env=env, input=reset_sql, check=False)
-        if result.returncode:
-            raise _WorkspaceOperationError("database identity SQL reset failed")
+            raise _WorkspaceOperationError("database restored, but database identity SQL reset failed")
     _logger.info("Database restore completed: %s", db_name)
     return 0
 
@@ -6468,7 +6472,7 @@ def _run_backup_restore_cli(target: str, action: str, args: list[str], prog: str
                 raise _WorkspaceOperationError(f"backup not found: {source}")
             source = source.resolve()
             if action == "restore-db":
-                return _restore_database(target, root, db_name, env, opts, source)
+                return _restore_database(target, root, db_name, env, opts, source, cfg)
             return _restore_filestore(target, root, db_name, env, opts, source, filestore)
 
         if action in ("backup-filestore-restic", "restore-filestore-restic", "restic"):

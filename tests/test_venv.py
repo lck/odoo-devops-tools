@@ -93,6 +93,12 @@ def native(root: Path):
 
     # Archive backup/restore and protection against accidental overwrite.
     pg("odoo", "UPDATE ir_config_parameter SET value='source-identity' WHERE key='database.uuid'")
+    pg("odoo", "UPDATE ir_config_parameter SET value='source-secret' WHERE key='database.secret'; "
+       "DELETE FROM ir_config_parameter WHERE key='base.login_cooldown_duration'; "
+       "INSERT INTO ir_config_parameter (key, value) VALUES "
+       "('database.enterprise_code', 'source-code'), ('database.expiration_reason', 'demo'), "
+       "('database.expiration_date', '2000-01-01 00:00:00') "
+       "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
     data = ws / "odoo-data/filestore/odoo"
     data.mkdir(parents=True, exist_ok=True)
     (data / "ci-marker").write_text("filestore-ci")
@@ -105,9 +111,18 @@ def native(root: Path):
     e2e_cli("venv", "setup", ws / "odoo-project.ini", "--root", ws, "--set", "config:db_name=odoo_restore")
     e2e_cli("venv", "restore-db", "--copy", backup, cwd=ws)
     assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='database.uuid'") != "source-identity"
+    assert pg("odoo_restore", "SELECT value <> 'source-secret' FROM ir_config_parameter WHERE key='database.secret'") == "t"
+    assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='base.login_cooldown_duration'") == "60"
+    assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='base.login_cooldown_after'") == "10"
+    assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='web.base.url'") == "http://localhost:8069"
+    assert pg("odoo_restore", "SELECT count(*) FROM ir_config_parameter WHERE key='database.enterprise_code'") == "0"
+    assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='database.expiration_reason'") == "demo"
+    assert pg("odoo_restore", "SELECT value::timestamp = CURRENT_DATE + INTERVAL '2 month' FROM ir_config_parameter WHERE key='database.expiration_date'") == "t"
     e2e_cli("venv", "restore-db", backup, cwd=ws, expect_failure=True)
     e2e_cli("venv", "restore-db", "--force", "--move", backup, cwd=ws)
     assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='database.uuid'") == "source-identity"
+    assert pg("odoo_restore", "SELECT count(*) FROM ir_config_parameter WHERE key='base.login_cooldown_duration'") == "0"
+    assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='database.enterprise_code'") == "source-code"
     e2e_cli("venv", "restore-filestore", filestore, cwd=ws)
     e2e_cli("venv", "restore-filestore", filestore, cwd=ws, expect_failure=True)
     e2e_cli("venv", "restore-filestore", "--force", filestore, cwd=ws)

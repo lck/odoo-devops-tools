@@ -239,6 +239,11 @@ def docker(root: Path):
         e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--set", "config:db_name=odoo_restore")
         e2e_cli("docker", "restore-db", "--move", db_backup, cwd=ws)
         e2e_cli("docker", "restore-db", db_backup, cwd=ws, expect_failure=True)
+        identity_query = "SELECT value FROM ir_config_parameter WHERE key='database.uuid'"
+        original_identity = execute("docker", "compose", "exec", "-T", "db", "psql", "-U", "odoo", "-d", "odoo_restore", "-tAc", identity_query, cwd=ws, capture=True).strip()
+        e2e_cli("docker", "restore-db", "--force", "--copy", db_backup, cwd=ws)
+        copied_identity = execute("docker", "compose", "exec", "-T", "db", "psql", "-U", "odoo", "-d", "odoo_restore", "-tAc", identity_query, cwd=ws, capture=True).strip()
+        assert original_identity and copied_identity and original_identity != copied_identity
         e2e_cli("docker", "restore-filestore", fs_backup, cwd=ws)
         e2e_cli("docker", "restore-filestore", fs_backup, cwd=ws, expect_failure=True)
         e2e_cli("docker", "restore-filestore", "--force", fs_backup, cwd=ws)
