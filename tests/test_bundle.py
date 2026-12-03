@@ -120,7 +120,7 @@ def test_bundle_preserves_subdirectory_and_source_root(tmp_path):
     reqs, addon_reqs = odt._sync_addon_sources(imported_layout, imported_cfg, False, Path("python"), False)
     assert reqs == addon_reqs == [modules / "requirements.txt"]
     assert (imported_layout.wheelhouse_dir / "all-requirements.lock.txt").is_file()
-    ok(cli("venv", "setup", "--root", imported, "--no-provisioning-log"))
+    ok(cli("venv", "setup", imported / "odoo-project.ini", "--root", imported, "--no-provisioning-log"))
     conf = configparser.ConfigParser()
     conf.read(imported / "odoo-configs/odoo-server.conf", encoding="utf-8")
     assert str(modules) in conf.get("options", "addons_path").split(",")

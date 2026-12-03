@@ -151,30 +151,35 @@ class IniSourceTests(WorkspaceTest):
                 self.assertIn("db_name = base_db", effective.read_text(encoding="utf-8"))
                 self.assertEqual(original, base.read_bytes())
 
-    def test_setup_warns_only_when_creating_default_with_other_ini_files(self):
+    def test_setup_requires_existing_ini_when_no_source_is_given(self):
         for workflow in ("docker", "venv"):
             with self.subTest(workflow=workflow):
                 workspace = self.root / workflow
                 workspace.mkdir()
-                # No warning for nested INIs or directories with an INI suffix.
-                (workspace / "directory.ini").mkdir()
-                (workspace / "directory.ini/nested.ini").write_text(DEFAULT_INI, encoding="utf-8")
-                output = ok(cli(workflow, "setup", "--root", workspace, "--no-provisioning-log"))
-                self.assertIn("No project configuration specified.", output)
-                self.assertIn("Creating default workspace configuration:", output)
-                self.assertNotIn("other INI files exist", output)
+                base = workspace / "base.ini"
+                base.write_text(DEFAULT_INI, encoding="utf-8")
                 effective = workspace / "odoo-project.ini"
-                effective.unlink()
-                for name in ("z-local.INI", "a-base.ini"):
-                    (workspace / name).write_text(DEFAULT_INI + "[config]\ndb_name = ignored_db\n", encoding="utf-8")
-                output = ok(cli(workflow, "setup", "--root", workspace, "--no-provisioning-log"))
-                self.assertIn("No odoo-project.ini found, but other INI files exist:\n  a-base.ini\n  z-local.INI", output)
-                self.assertIn("To use another project configuration, specify its path explicitly.", output)
-                self.assertNotIn("nested.ini", output)
-                self.assertNotIn("directory.ini", output)
-                self.assertNotIn("ignored_db", effective.read_text(encoding="utf-8"))
-                output = ok(cli(workflow, "setup", "--root", workspace, "--no-provisioning-log"))
-                self.assertNotIn("other INI files exist", output)
+                missing = f"Project configuration not found: {effective.resolve()}"
+                fails(cli(workflow, "setup", "-r", workspace, "--sync"), missing)
+                fails(cli(workflow, "setup", cwd=workspace), missing)
+                fails(cli(workflow, "setup", "-i", base, "-r", workspace), missing)
+                self.assertEqual(list(workspace.iterdir()), [base])
+                absent = workspace / "missing"
+                fails(cli(workflow, "setup", "-r", absent), "Project configuration not found:")
+                self.assertFalse(absent.exists())
+                ok(cli(workflow, "setup", base, "-r", workspace))
+                before = effective.read_bytes()
+                output = ok(cli(workflow, "setup", "-r", workspace))
+                self.assertIn(f"Using existing workspace configuration: {effective.resolve()}", output)
+                self.assertNotIn("Saved effective configuration:", output)
+                self.assertEqual(before, effective.read_bytes())
+                ok(cli(workflow, "setup", "-r", workspace, "-S", "config:db_name=override_db"))
+                self.assertIn("db_name = override_db", effective.read_text(encoding="utf-8"))
+                extra = workspace / "extra.ini"
+                extra.write_text("[config]\nhttp_port = 8072\n", encoding="utf-8")
+                ok(cli(workflow, "setup", "-r", workspace, "-i", extra))
+                self.assertIn("http_port = 8072", effective.read_text(encoding="utf-8"))
+                self.assertIn("db_name = override_db", effective.read_text(encoding="utf-8"))
 
     def test_explicit_invalid_source_does_not_replace_effective_ini(self):
         effective = self.project(DEFAULT_INI + "[config]\ndb_name = good_db\n")
@@ -361,6 +366,6 @@ def test_subdirectory_requires_repo(tmp_path):
 def test_local_path_rejects_subdirectory_override(tmp_path):
     make_nested_addons(tmp_path / "local")
     write_addon_project(tmp_path, "path = local/src/addons\n")
-    fails(cli("docker", "setup", "--root", tmp_path,
+    fails(cli("docker", "setup", tmp_path / "odoo-project.ini", "--root", tmp_path,
               "--set", "addons.company:subdirectory=src/addons",
               "--no-provisioning-log"), "'subdirectory' can only be used with 'repo'")

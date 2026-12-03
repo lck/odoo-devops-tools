@@ -24,6 +24,7 @@ class GeneratedCompletions(WorkspaceTest):
                 else:
                     self.assertIn("--set", script)
                     self.assertIn("--extra-var", script)
+                self.assertIn("-r", script)
                 self.assertNotIn("odoo-version", script)
                 self.assertNotIn("--name", script)
 
@@ -56,6 +57,8 @@ class GeneratedCompletions(WorkspaceTest):
           COMP_WORDS=(odoo-compose venv setup --cre); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --create-venv '* ]]
           [[ " ${COMPREPLY[*]} " != *' --create-docker-deploy '* ]]
+          COMP_WORDS=(odoo-compose venv run -r); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' -r '* ]]
           COMP_WORDS=(odoo-compose completion po); COMP_CWORD=2; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' powershell '* ]]
         '''

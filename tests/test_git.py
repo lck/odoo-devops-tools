@@ -48,7 +48,7 @@ class GitSourceSelection(WorkspaceTest):
                 ws = self.root / (flow + "-" + source)
                 ws.mkdir()
                 self.project("[odoo]\nversion = 19.0\n" + f"repo = {self.odoo}\nbranch = main\n" + f"[addons.one]\nrepo = {self.addon}\nbranch = main\n" + f"[docker]\nodoo_source = {source}\n", ws)
-                ok(cli(flow, "setup", "--root", ws, "--sync", "--no-provisioning-log"))
+                ok(cli(flow, "setup", ws / "odoo-project.ini", "--root", ws, "--sync", "--no-provisioning-log"))
                 self.assertTrue((ws / "odoo-addons/one/marker.txt").exists())
                 self.assertEqual((ws / "odoo/odoo-bin").exists(), need_odoo)
 
@@ -66,7 +66,7 @@ class GitSourceSelection(WorkspaceTest):
         fresh = self.root / "all-local"
         fresh.mkdir()
         self.project("[odoo]\nversion = 19.0\npath = " + str(self.odoo) + "\n[addons.one]\npath = " + str(self.addon) + "\n", fresh)
-        ok(cli("venv", "setup", "--root", fresh, "--sync", "--no-provisioning-log"))
+        ok(cli("venv", "setup", fresh / "odoo-project.ini", "--root", fresh, "--sync", "--no-provisioning-log"))
         self.assertFalse((fresh / "odoo-addons/one/.git").exists())
 
     def test_ini_includes_select_git_sources(self):
@@ -169,7 +169,7 @@ def test_nested_addon_cli_workflows(tmp_path):
     workspace.mkdir()
     # Exercise --set on the actual CLI; setup must persist the option for later use.
     ini = write_addon_project(workspace, options)
-    output = ok(cli("docker", "setup", "--root", workspace, "--sync-addons", "--create-docker-deploy",
+    output = ok(cli("docker", "setup", workspace / "odoo-project.ini", "--root", workspace, "--sync-addons", "--create-docker-deploy",
            "--set", "addons.company:subdirectory=src/addons", "--no-provisioning-log"))
     root = workspace / "odoo-addons/company"
     assert (root / "root_module/__manifest__.py").is_file()
@@ -195,7 +195,7 @@ def test_nested_addon_cli_workflows(tmp_path):
             assert ignored not in reqs
 
     # Without syncing again, native setup must reuse the existing directory and dependencies.
-    ok(cli("venv", "setup", "--root", workspace, "--no-provisioning-log"))
+    ok(cli("venv", "setup", workspace / "odoo-project.ini", "--root", workspace, "--no-provisioning-log"))
     conf = configparser.ConfigParser()
     conf.read(workspace / "odoo-configs/odoo-server.conf", encoding="utf-8")
     paths = conf.get("options", "addons_path").split(",")
@@ -223,7 +223,7 @@ def test_local_path_directly_selects_addons(tmp_path):
     assert odt._resolve_addon_modules_path(layout, "company", cfg.addons["company"]) == modules.resolve()
     reqs, addon_reqs = odt._sync_addon_sources(layout, cfg, True, None, False)
     assert reqs == addon_reqs == [modules.resolve() / "requirements.txt"]
-    ok(cli("docker", "setup", "--root", tmp_path, "--create-docker-deploy", "--no-provisioning-log"))
+    ok(cli("docker", "setup", tmp_path / "odoo-project.ini", "--root", tmp_path, "--create-docker-deploy", "--no-provisioning-log"))
     assert (tmp_path / "docker/deploy/addons/nested_module/__manifest__.py").is_file()
     assert not (tmp_path / "docker/deploy/addons/root_module").exists()
 

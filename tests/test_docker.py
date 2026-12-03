@@ -20,6 +20,10 @@ from tests.integration_support import (
 
 class DockerGeneration(WorkspaceTest):
 
+    def setUp(self):
+        super().setUp()
+        self.project()
+
     def test_invalid_docker_images(self):
         for value in ("odoo:19 RUN echo INJECTED", "odoo:19\\RUN", "odoo:19\nRUN echo INJECTED"):
             with self.subTest(image=value):
@@ -101,7 +105,7 @@ class DockerActions(WorkspaceTest):
             if not stub or "odt-mock-docker" not in Path(stub).parts:
                 self.skipTest("Windows Docker mock is available in CI only")
         self.env = dict(ODT_DIRECT_LOG=str(self.log), PATH=str(folder) + os.pathsep + os.environ["PATH"])
-        ok(cli("docker", "setup", "--root", self.ws, "--no-provisioning-log", env=self.env))
+        ok(cli("docker", "setup", self.ws / "odoo-project.ini", "--root", self.ws, "--no-provisioning-log", env=self.env))
 
     def run_cli(self, command, *args):
         return cli("docker", command, "--root", self.ws, *args, env=self.env)
@@ -184,7 +188,7 @@ def docker(root: Path):
     db = network + "-db"
     image = network + "-deploy"
     try:
-        e2e_cli("docker", "setup", "--root", ws, "--sync-addons", "--create-docker-deploy")
+        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--sync-addons", "--create-docker-deploy")
         require(ws / "odoo-addons/oca-web/.git")
         require(ws / "docker/local/Dockerfile")
         require(ws / "docker/deploy/Dockerfile")
@@ -232,7 +236,7 @@ def docker(root: Path):
         e2e_cli("docker", "backup-filestore", fs_backup, cwd=ws)
         require(db_backup)
         require(fs_backup)
-        e2e_cli("docker", "setup", "--root", ws, "--set", "config:db_name=odoo_restore")
+        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--set", "config:db_name=odoo_restore")
         e2e_cli("docker", "restore-db", "--move", db_backup, cwd=ws)
         e2e_cli("docker", "restore-db", db_backup, cwd=ws, expect_failure=True)
         e2e_cli("docker", "restore-filestore", fs_backup, cwd=ws)
@@ -241,7 +245,7 @@ def docker(root: Path):
         restic_env = {"RESTIC_REPOSITORY": str(root / "restic"), "RESTIC_PASSWORD": "test-password", "RESTIC_HOST": "odoo-compose-ci"}
         e2e_cli("docker", "restic", "--root", ws, "init", env=restic_env)
         e2e_cli("docker", "backup-filestore-restic", cwd=ws, env=restic_env)
-        e2e_cli("docker", "setup", "--root", ws, "--set", "config:db_name=odoo_restic_restore")
+        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--set", "config:db_name=odoo_restic_restore")
         restic_env["RESTIC_SOURCE_DB_NAME"] = "odoo_restore"
         e2e_cli("docker", "restore-filestore-restic", "latest", cwd=ws, env=restic_env)
         e2e_cli("docker", "restore-filestore-restic", "latest", cwd=ws, env=restic_env, expect_failure=True)

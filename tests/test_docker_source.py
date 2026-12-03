@@ -12,8 +12,9 @@ def docker_source(root: Path):
     """Docker image running a Git checkout of Odoo 19 instead of the packaged Odoo."""
     ws = root / "docker-source"
     ws.mkdir()
+    (ws / "odoo-project.ini").write_text("[odoo]\nversion = 19.0\n", encoding="utf-8")
     try:
-        e2e_cli("docker", "setup", "--root", ws, "--sync-all",
+        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--sync-all",
             "--set", "odoo:version=19.0",
             "--set", "virtualenv:constraints=packaging<1000",
             "--set", "docker:odoo_source=workspace")

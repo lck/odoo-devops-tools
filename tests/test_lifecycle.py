@@ -76,7 +76,7 @@ esac
         self.command("up")
         self.assertNotIn("--force-recreate", self.log.read_text())
         self.project("[odoo]\nversion = 19.0\n[config]\ndev_mode = all\n")
-        self.command("setup")
+        self.command("setup", self.ws / "odoo-project.ini")
         self.command("up")
         self.assertIn("--no-deps --force-recreate odoo", self.log.read_text())
         self.command("up", "--build", "--recreate")

@@ -102,7 +102,7 @@ def native(root: Path):
     e2e_cli("venv", "backup-filestore", filestore, cwd=ws)
     require(backup)
     require(filestore)
-    e2e_cli("venv", "setup", "--root", ws, "--set", "config:db_name=odoo_restore")
+    e2e_cli("venv", "setup", ws / "odoo-project.ini", "--root", ws, "--set", "config:db_name=odoo_restore")
     e2e_cli("venv", "restore-db", "--copy", backup, cwd=ws)
     assert pg("odoo_restore", "SELECT value FROM ir_config_parameter WHERE key='database.uuid'") != "source-identity"
     e2e_cli("venv", "restore-db", backup, cwd=ws, expect_failure=True)
@@ -118,7 +118,7 @@ def native(root: Path):
         restic_env = {"RESTIC_REPOSITORY": str(root / "restic"), "RESTIC_PASSWORD": "ci-test-password", "RESTIC_HOST": "odoo-compose-ci"}
         execute("restic", "init", env=restic_env)
         e2e_cli("venv", "backup-filestore-restic", cwd=ws, env=restic_env)
-        e2e_cli("venv", "setup", "--root", ws, "--set", "config:db_name=odoo_restic_restore")
+        e2e_cli("venv", "setup", ws / "odoo-project.ini", "--root", ws, "--set", "config:db_name=odoo_restic_restore")
         restic_env["RESTIC_SOURCE_DB_NAME"] = "odoo_restore"
         e2e_cli("venv", "restore-filestore-restic", "latest", cwd=ws, env=restic_env)
         e2e_cli("venv", "restore-filestore-restic", "latest", cwd=ws, env=restic_env, expect_failure=True)

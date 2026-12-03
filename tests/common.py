@@ -58,9 +58,14 @@ class WorkspaceTest(unittest.TestCase):
         return path
 
     def invoke(self, workflow="venv", command="setup", *args, root=None, **kw):
-        return cli(workflow, command, "--root", root or self.ws, *args, **kw)
+        root = root or self.ws
+        if command == "setup" and "--show-last-run" not in args and "--create-from-bundle" not in args:
+            return cli(workflow, command, root / "odoo-project.ini", "--root", root, *args, **kw)
+        return cli(workflow, command, "--root", root, *args, **kw)
 
     def setup_ws(self, workflow="venv", *args, **kw) -> str:
+        if not (self.ws / "odoo-project.ini").exists():
+            self.project()
         return ok(self.invoke(workflow, "setup", "--no-provisioning-log", *args, **kw))
 
 

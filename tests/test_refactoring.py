@@ -29,6 +29,27 @@ def test_main_does_not_mutate_argv(capsys):
         assert sys.argv == original
 
 
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_runtime_ini_and_root_select_same_workspace(tmp_path, monkeypatch, workflow):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root, "[config]\ndb_name = demo\n")
+    monkeypatch.chdir(tmp_path)
+    builder_name = "_build_native_odoo_command" if workflow == "venv" else "_build_docker_odoo_command"
+    with patch.object(odt, builder_name, return_value=["odoo"]) as builder, \
+            patch.object(odt.subprocess, "run") as execute:
+        execute.return_value.returncode = 0
+        for args in (["workspace/odoo-project.ini"], ["-r", "workspace"], ["--root", "workspace"]):
+            assert odt._run_odoo_cli(workflow, "run", [*args, "-i", "base"], "odoo-compose") == 0
+            assert builder.call_args.args[-1] == ["-i", "base"]
+            assert execute.call_args.kwargs["cwd"] == root.resolve()
+        assert odt._run_odoo_cli(workflow, "run", ["-r", "workspace", "--", "-r", "dbuser"], "odoo-compose") == 0
+        assert builder.call_args.args[-1] == ["-r", "dbuser"]
+        with pytest.raises(SystemExit) as exc:
+            odt._run_odoo_cli(workflow, "run", ["workspace"], "odoo-compose")
+        assert exc.value.code == 2
+
+
 def test_explicit_ini_keys_exclude_defaults():
     cp = configparser.ConfigParser()
     cp.read_string("[DEFAULT]\nshared = x\n[config]\ndb_name = test_db\n")

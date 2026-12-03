@@ -49,6 +49,7 @@ _logger = logging.getLogger("odoo-compose")
 _COMPLETION_SHELLS = ("bash", "zsh", "fish", "powershell")
 _COMPLETION_PATH_OPTIONS = {
     "--root": "directory",
+    "-r": "directory",
     "--create-from-bundle": "file",
     "--create-bundle": "file",
     "--dry-run": "directory",
@@ -83,10 +84,6 @@ _BUNDLE_IGNORED_NAMES = {
 _BUNDLE_IGNORED_SUFFIXES = {".pyc", ".pyo"}
 
 _DEFAULT_ODOO_VERSION = "19.0"
-_DEFAULT_PROJECT_INI_TEMPLATE = f"""
-[odoo]
-version = {_DEFAULT_ODOO_VERSION}
-"""
 
 _DEFAULT_REQUIREMENTS = [
     "pip",
@@ -780,21 +777,6 @@ def _write_provisioning_record(layout: Layout, run_id: str, record: dict[str, An
     run_path, _source_ini_path, _resolved_ini_path, last_path = _provisioning_paths(layout, run_id)
     _write_json_atomic(run_path, record)
     _write_json_atomic(last_path, record)
-
-
-def _write_default_project_ini_template(ini_path: Path) -> None:
-    """Create the bundled default project INI template at ``ini_path``."""
-    if ini_path.exists():
-        if not ini_path.is_file():
-            raise Exception(f"Default INI path exists but is not a file: {ini_path}")
-        return
-
-    _write_text_file(
-        ini_path,
-        _DEFAULT_PROJECT_INI_TEMPLATE,
-        private=True,
-        atomic=True,
-    )
 
 
 def _resolved_ini_for_manifest(
@@ -3886,19 +3868,19 @@ def create_workspace_bundle(
     if not lock_path.is_file():
         raise Exception(
             f"Cannot create workspace bundle because the dependency lock is missing: {lock_path}\n"
-            "Run odoo-compose venv setup --create-venv first to build a complete wheelhouse."
+            "Run odoo-compose venv setup odoo-project.ini --create-venv first to build a complete wheelhouse."
         )
     constraints_path = wheelhouse / "constraints.txt"
     if cfg.virtualenv.constraints and not constraints_path.is_file():
         raise Exception(
             f"Cannot create workspace bundle because constraints are missing: {constraints_path}\n"
-            "Run odoo-compose venv setup --create-venv first to build a complete wheelhouse."
+            "Run odoo-compose venv setup odoo-project.ini --create-venv first to build a complete wheelhouse."
         )
     build_constraints_path = wheelhouse / "build-constraints.txt"
     if cfg.virtualenv.build_constraints and not build_constraints_path.is_file():
         raise Exception(
             f"Cannot create workspace bundle because build constraints are missing: {build_constraints_path}\n"
-            "Run odoo-compose venv setup --create-venv first to build a complete wheelhouse."
+            "Run odoo-compose venv setup odoo-project.ini --create-venv first to build a complete wheelhouse."
         )
 
     included_roots = [odoo_source, wheelhouse, *addon_sources.values()]
@@ -5612,8 +5594,8 @@ def build_parser(
                       "  completion SHELL             Generate shell completion for both workflows\n"
                       "\nExamples:\n"
                       "  odoo-compose venv init ./my-project\n"
-                      "  odoo-compose docker setup ./odoo19 --sync\n"
-                      "  odoo-compose venv setup ./odoo19 --sync --create-venv\n"
+                      "  odoo-compose docker setup odoo-project-base.ini -r workspace --sync\n"
+                      "  odoo-compose venv setup odoo-project-base.ini -r workspace --sync --create-venv\n"
                       "  odoo-compose completion bash\n"
                       "\nUse 'odoo-compose <docker|venv> COMMAND --help' for command help.\n")
         else:
@@ -5633,7 +5615,7 @@ def build_parser(
         epilog = """Create or update an Odoo Docker workspace.
 
 Examples:
-  odoo-compose docker setup ./odoo19 --sync
+  odoo-compose docker setup odoo-project-base.ini -r workspace --sync
   odoo-compose docker setup --sync --create-docker-deploy
   odoo-compose docker setup ./odoo-project.ini --show-last-run
 """
@@ -5642,8 +5624,9 @@ Examples:
 The virtual environment is recreated only when explicitly requested.
 
 Examples:
-  odoo-compose venv setup ./odoo19 --sync --create-venv
-  odoo-compose venv setup -i base.ini -i addons.ini --sync --create-venv
+  odoo-compose venv setup odoo-project-base.ini -r workspace --sync --create-venv
+  odoo-compose venv setup -r workspace --sync --create-venv
+  odoo-compose venv setup base.ini -i addons.ini --sync --create-venv
   odoo-compose venv setup --create-from-bundle ./workspace-bundle.zip --root ./restored
 """
 
@@ -5654,23 +5637,22 @@ Examples:
         epilog=epilog,
     )
     parser.add_argument(
-        "source", nargs="?", metavar="ROOT|INI",
-        help=("Workspace directory (created if needed), an existing local INI file, "
-              "a git+REPO_URL//PATH.ini?ref=REF source, or a remote INI URL. "
-              "An existing file or a path ending in .ini is treated as an INI source."),
+        "ini", nargs="?", metavar="INI",
+        help=("Local INI file, git+REPO_URL//PATH.ini?ref=REF source, or remote INI URL. "
+              "Defaults to an existing ROOT/odoo-project.ini."),
     )
     parser.add_argument(
         "-i", "--include", dest="include_inis", action="append", default=[], metavar="INI",
         help="Include an additional project INI layer; repeat for multiple layers.",
     )
     parser.add_argument(
-        "--root",
+        "-r", "--root",
         metavar="ROOT",
         default=None,
         help=(
             "Override workspace ROOT directory. "
-            "When INI is omitted, ROOT defaults to the current working directory. "
-            "Explicit ROOT is created automatically if needed."
+            "Defaults to the local INI directory or current directory without a local INI. "
+            "Created if needed when provisioning from an explicit INI or bundle."
         ),
     )
 
@@ -5851,23 +5833,17 @@ def _root_for_show_last_run(parser: argparse.ArgumentParser, args: argparse.Name
             "use --root or a local positional INI path."
         )
 
-    raw_root = getattr(args, "root", None)
-    if raw_root:
-        root_candidate = Path(raw_root).expanduser()
-    else:
-        raw_ini = (getattr(args, "ini", None) or "").strip()
-        if raw_ini:
-            git_ini_source, url_ini_source = _parse_remote_ini_sources(parser, raw_ini)
-            if git_ini_source is not None or url_ini_source is not None:
-                parser.error(
-                    "Remote INI sources cannot be used with --show-last-run; "
-                    "use --root to select the workspace."
-                )
-
-            ini_path = _resolve_local_ini_path(parser, raw_ini)
-            root_candidate = ini_path.parent
-        else:
-            root_candidate = Path.cwd()
+    raw_ini = (args.ini or "").strip()
+    ini_path = None
+    if raw_ini:
+        git_ini_source, url_ini_source = _parse_remote_ini_sources(parser, raw_ini)
+        if git_ini_source is not None or url_ini_source is not None:
+            parser.error(
+                "Remote INI sources cannot be used with --show-last-run; "
+                "use --root to select the workspace."
+            )
+        ini_path = _resolve_local_ini_path(parser, raw_ini)
+    root_candidate = Path(args.root).expanduser() if args.root else (ini_path.parent if ini_path else Path.cwd())
 
     try:
         root = root_candidate.resolve()
@@ -5880,6 +5856,19 @@ def _root_for_show_last_run(parser: argparse.ArgumentParser, args: argparse.Name
         parser.error(f"ROOT path is not a directory: {root}")
 
     return root
+
+
+def _existing_workspace(parser: argparse.ArgumentParser, opts: argparse.Namespace) -> tuple[Path, Path]:
+    """Select an existing workspace and its local project definition."""
+    raw_ini = getattr(opts, "ini", None)
+    ini = _resolve_local_ini_path(parser, raw_ini) if raw_ini else None
+    root = Path(opts.root).expanduser().resolve() if opts.root else (ini.parent if ini else Path.cwd().resolve())
+    if not root.is_dir():
+        parser.error(f"workspace ROOT does not exist: {root}")
+    ini = ini or root / _DEFAULT_PROJECT_INI_NAME
+    if not ini.is_file():
+        parser.error(f"workspace project file not found: {ini}")
+    return root, ini
 
 
 class _NeutralizeSqlError(Exception):
@@ -5955,7 +5944,8 @@ def _build_neutralize_parser(prog: str) -> argparse.ArgumentParser:
         prog=f"{prog} neutralize",
         description="Neutralize an existing workspace database or preview interpolated workspace SQL.",
     )
-    parser.add_argument("--root", default=".", metavar="ROOT", help="Workspace directory (default: current directory).")
+    parser.add_argument("ini", nargs="?", metavar="INI", help="Local project INI (default: ROOT/odoo-project.ini).")
+    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: INI directory or current directory).")
     parser.add_argument(
         "--dry-run", nargs="?", const="", default=None, metavar="OUTPUT_DIR",
         help="Only save interpolated custom SQL to OUTPUT_DIR; default: .odt-env/neutralize-preview.",
@@ -5967,12 +5957,7 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
     """Neutralize an existing workspace directly from the installed CLI."""
     parser = _build_neutralize_parser(prog)
     opts = parser.parse_args(args)
-    root = Path(opts.root).expanduser().resolve()
-    if not root.is_dir():
-        parser.error(f"workspace ROOT does not exist: {root}")
-    ini_path = root / _DEFAULT_PROJECT_INI_NAME
-    if not ini_path.is_file():
-        parser.error(f"workspace project file not found: {ini_path}")
+    root, ini_path = _existing_workspace(parser, opts)
 
     try:
         cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False)
@@ -6255,7 +6240,7 @@ def _build_backup_restore_parser(action: str, prog: str) -> argparse.ArgumentPar
     parser = argparse.ArgumentParser(
         prog=f"{prog} {action}", description=descriptions[action],
     )
-    parser.add_argument("--root", default=".", metavar="ROOT", help="Workspace root (default: current directory).")
+    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: current directory).")
     if action in ("restore-db", "restore-filestore", "restore-filestore-restic"):
         parser.add_argument("--force", action="store_true", help="Replace an existing destination (destructive).")
     if action == "restore-db":
@@ -6463,12 +6448,7 @@ def _run_backup_restore_cli(target: str, action: str, args: list[str], prog: str
         opts.restic_args = extra + opts.restic_args
     else:
         opts = parser.parse_args(args)
-    root = Path(opts.root).expanduser().resolve()
-    if not root.is_dir():
-        parser.error(f"workspace ROOT does not exist: {root}")
-    ini_path = root / _DEFAULT_PROJECT_INI_NAME
-    if not ini_path.is_file():
-        parser.error(f"workspace project file not found: {ini_path}")
+    root, ini_path = _existing_workspace(parser, opts)
 
     try:
         cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False)
@@ -6516,14 +6496,15 @@ def _build_odoo_parser(action: str, prog: str) -> argparse.ArgumentParser:
         "update": "Update installed Odoo modules using click-odoo-update.",
         "test": "Run Odoo tests (--test-enable --stop-after-init).",
     }
-    epilog = "Additional options are forwarded to Odoo."
+    epilog = "Specify INI first, if used. Additional options are forwarded to Odoo; use -- for conflicting options."
     if action == "update":
-        epilog = "Additional options are forwarded to click-odoo-update."
+        epilog = "Specify INI first, if used. Additional options are forwarded to click-odoo-update; use -- for conflicting options."
     parser = argparse.ArgumentParser(
         prog=f"{prog} {action}", description=descriptions[action],
         epilog=epilog,
     )
-    parser.add_argument("--root", default=".", metavar="ROOT", help="Workspace root (default: current directory).")
+    parser.add_argument("ini", nargs="?", metavar="INI", help="Local project INI (default: ROOT/odoo-project.ini).")
+    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: INI directory or current directory).")
     if action == "update":
         parser.add_argument("--all", action="store_true", help="Update all installed modules.")
     return parser
@@ -6590,15 +6571,13 @@ def _build_native_odoo_command(
 def _run_odoo_cli(target: str, action: str, args: list[str], prog: str) -> int:
     """Run an Odoo operation directly, preserving its terminal and exit status."""
     parser = _build_odoo_parser(action, prog)
-    opts, passthrough = parser.parse_known_args(args)
+    # The optional INI precedes forwarded Odoo arguments. An empty placeholder
+    # prevents argparse from consuming the value of an unknown Odoo option.
+    opts, passthrough = parser.parse_known_args(args if args and not args[0].startswith("-") else ["", *args])
     if passthrough and passthrough[0] == "--":
         passthrough = passthrough[1:]
-    root = Path(opts.root).expanduser().resolve()
-    if not root.is_dir():
-        parser.error(f"workspace ROOT does not exist: {root}")
-    ini = root / _DEFAULT_PROJECT_INI_NAME
-    if not ini.is_file():
-        parser.error(f"workspace project file not found: {ini}")
+    root, ini = _existing_workspace(parser, opts)
+
     try:
         cfg = load_project_config(ini, log_resolved=False, log_overrides=False)
         if target == "docker":
@@ -6625,7 +6604,8 @@ def _build_lifecycle_parser(action: str, prog: str, target: str) -> argparse.Arg
         "status": "Show the current workspace runtime status without changing anything.",
     }
     parser = argparse.ArgumentParser(prog=f"{prog} {action}", description=descriptions[action])
-    parser.add_argument("--root", default=".", metavar="ROOT", help="Existing workspace root (default: current directory).")
+    parser.add_argument("ini", nargs="?", metavar="INI", help="Local project INI (default: ROOT/odoo-project.ini).")
+    parser.add_argument("-r", "--root", metavar="ROOT", help="Workspace root (default: INI directory or current directory).")
     if action == "up" and target == "docker":
         parser.add_argument("--build", action="store_true", help="Build the Docker image before starting services.")
         parser.add_argument("--recreate", action="store_true", help="Force recreation of the Odoo container only.")
@@ -6898,7 +6878,7 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
         conf = Layout.from_root(root).conf_path
         # Native up requires a provisioned environment. Never recreate the venv.
         if not (_venv_executable(root / "venv", "python")).is_file():
-            raise _WorkspaceOperationError("native virtualenv not found; run setup --create-venv first")
+            raise _WorkspaceOperationError("native virtualenv not found; run setup odoo-project.ini --create-venv first")
         sync_project(ini, sync_odoo=False, sync_addons=False, root_override=root,
                      target="venv", no_provisioning_log=True)
         if running and state.get("config_sha256") == _sha256_file(conf):
@@ -6917,12 +6897,8 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
 def _run_lifecycle_cli(target: str, action: str, args: list[str], prog: str) -> int:
     parser = _build_lifecycle_parser(action, prog, target)
     opts = parser.parse_args(args)
-    root = Path(opts.root).expanduser().resolve()
-    if not root.is_dir():
-        parser.error(f"workspace ROOT does not exist: {root}")
-    ini = root / _DEFAULT_PROJECT_INI_NAME
-    if not ini.is_file():
-        parser.error(f"workspace project file not found: {ini}; run setup first")
+    root, ini = _existing_workspace(parser, opts)
+
     try:
         if target == "docker":
             return _run_docker_lifecycle(action, root, ini, opts)
@@ -6985,7 +6961,7 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         f"        *) opts={shlex.quote(' '.join(options['']))} ;;",
         '    esac',
         '    case "$prev" in',
-        '        --root) mapfile -t COMPREPLY < <(compgen -d -- "$cur"); compopt -o filenames 2>/dev/null || true; return ;;',
+        '        -r|--root) mapfile -t COMPREPLY < <(compgen -d -- "$cur"); compopt -o filenames 2>/dev/null || true; return ;;',
         '        --create-bundle|--dry-run)',
         '            if [[ "$cur" != -* ]]; then',
         '                mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
@@ -7077,7 +7053,7 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '        *) return ;;',
         '    esac',
         '    case "${words[CURRENT-1]}" in',
-        '        --root) _files -/; return ;;',
+        '        -r|--root) _files -/; return ;;',
         '        --create-bundle|--dry-run) [[ "$PREFIX" != -* ]] && _files && return ;;',
         '        --create-from-bundle|-i|--include) _files; return ;;',
         '        -e|--extra-var|-S|--set) return ;;',
@@ -7190,7 +7166,7 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        $candidates = if ($wordToComplete.StartsWith("-")) { @("--help", "-h", "--version") } else { $commands }',
         '    } elseif ($action -eq "completion" -and $before.Count -eq 2) {',
         '        $candidates = $shells',
-        '    } elseif ($previous -eq "--root") {',
+        '    } elseif ($previous -in @("-r", "--root")) {',
         '        $pathType = "directory"',
         '    } elseif ($previous -in @("--create-bundle", "--dry-run") -and -not $wordToComplete.StartsWith("-")) {',
         '        $pathType = "file"',
@@ -7292,7 +7268,7 @@ def _render_project_readme(version: str, target: str) -> str:
         requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
 and the PostgreSQL server and client tools. PostgreSQL must be running
 and accessible to the configured database user."""
-        getting_started = f"""Review `workspace/odoo-project-base.ini`, especially the Odoo version and local
+        getting_started = f"""Review `odoo-project-base.ini`, especially the Odoo version and local
 PostgreSQL connection settings. The generated configuration uses Odoo {version}.
 The default credentials are for local development only;
 never commit real secrets.
@@ -7300,8 +7276,8 @@ never commit real secrets.
 Run the following commands from the repository root:
 
 ```bash
+odoo-compose venv setup odoo-project-base.ini -r workspace --sync --create-venv
 cd workspace
-odoo-compose venv setup odoo-project-base.ini --sync --create-venv
 odoo-compose venv run
 ```
 
@@ -7326,8 +7302,8 @@ odoo-compose venv run
 Press `Ctrl+C` in the running terminal to stop Odoo. To restart it, stop it
 and run the same command again."""
         dependency_update = ("After changing Python dependencies or adding addon sources, stop Odoo and\n"
-                             "run setup with `--sync --create-venv` again. Specify the base INI and\n"
-                             "any local layers if the configuration has changed.")
+                             "run `setup --sync --create-venv` again. Specify the base INI and\n"
+                             "any local layers with `-r .` if the configuration has changed (paths relative to `workspace/`).")
         restore = """Stop Odoo with `Ctrl+C` in its running terminal before restoring its database
 and filestore:
 
@@ -7342,12 +7318,12 @@ odoo-compose venv run
         requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
 and Docker with the Compose plugin. Docker must be running and accessible.
 PostgreSQL is provided by the generated Compose environment."""
-        getting_started = f"""Review `workspace/odoo-project-base.ini`, especially the Odoo version ({version}).
+        getting_started = f"""Review `odoo-project-base.ini`, especially the Odoo version ({version}).
 Run the following commands from the repository root:
 
 ```bash
+odoo-compose docker setup odoo-project-base.ini -r workspace --sync
 cd workspace
-odoo-compose docker setup odoo-project-base.ini --sync
 odoo-compose docker up --build
 ```
 
@@ -7374,9 +7350,10 @@ Stop the workspace (preserving data):
 ```bash
 odoo-compose docker down
 ```"""
-        dependency_update = ("After changing Python dependencies or adding addon sources, run setup with\n"
-                             "`--sync` again. Specify the base INI and any local layers if the\n"
-                             "configuration has changed, then run `odoo-compose docker up --build`.")
+        dependency_update = ("After changing Python dependencies or adding addon sources, run\n"
+                             "`setup --sync` again. Specify the base INI and any local layers if the\n"
+                             "configuration has changed (use `-r .` and paths relative to `workspace/`),\n"
+                             "then run `odoo-compose docker up --build`.")
         restore = """Stop only the Odoo service before restoring its database and filestore.
 Keep PostgreSQL running for the restore operations:
 
@@ -7399,18 +7376,17 @@ locally generated workspace managed by [odoo-devops-tools](https://github.com/lc
 ```text
 addons/                     # Custom addon sources
 third-party/                # Vendored external addon sources
-workspace/
-    odoo-project-base.ini   # Shared configuration
-    odoo-project-local.ini  # Optional local overrides (ignored)
-    odoo-project.ini        # Generated effective configuration (ignored)
-    neutralize/             # Project-specific neutralization SQL scripts
+neutralize/                 # Project-specific neutralization SQL scripts
+odoo-project-base.ini       # Shared configuration
+odoo-project-local.ini      # Optional local overrides (ignored)
+workspace/                  # Generated, ignored
+    odoo-project.ini        # Effective configuration
 .gitignore
 README.md
 ```
 
 Git tracks the source code, base configuration and neutralization scripts.
-Local overrides and generated workspace files are ignored. The local and
-effective INI files are not created by initialization. The `.gitkeep` files
+Local overrides and generated workspace files are ignored. The local INI and workspace are not created by initialization. The `.gitkeep` files
 keep empty source and script directories in Git; they can be removed once
 those directories contain tracked files.
 
@@ -7436,8 +7412,8 @@ configure the native PostgreSQL connection in the base or local INI.
 
 ## Configuration layers
 
-Keep shared settings in `workspace/odoo-project-base.ini`. For personal
-settings, optionally create `workspace/odoo-project-local.ini`, for example:
+Keep shared settings in `odoo-project-base.ini`. For personal
+settings, optionally create `odoo-project-local.ini`, for example:
 
 ```ini
 [config]
@@ -7446,16 +7422,17 @@ http_port = 8070
 ```
 
 Keep real credentials in the ignored local INI, not in the base file.
-From `workspace/`, apply the base and optional local settings explicitly:
+From the repository root, apply the base and optional local settings explicitly:
 
 ```bash
-odoo-compose {target} setup odoo-project-base.ini -i odoo-project-local.ini {setup_flags}
+odoo-compose {target} setup odoo-project-base.ini -i odoo-project-local.ini -r workspace {setup_flags}
 ```
 
 Later layers override earlier ones. Setup saves the
-result as `odoo-project.ini`; subsequent commands (including setup without an
-explicit INI) use that effective configuration. Reapply the base and all desired
-layers whenever you change them; they are not discovered or reloaded automatically.
+result as `workspace/odoo-project.ini`; subsequent workspace commands,
+including repeated setup, use that effective configuration by default.
+Reapply the base and all desired layers whenever
+you change them; they are not discovered or reloaded automatically.
 For configuration-only changes, omit the provisioning flags.
 
 ## Daily development
@@ -7503,7 +7480,7 @@ Place custom modules in `addons/`. Import external addon sources into
 `third-party/` and keep them in this repository as ordinary tracked files,
 not submodules. Record their upstream repositories and revisions.
 
-Register each external source in `workspace/odoo-project-base.ini`, for example:
+Register each external source in `odoo-project-base.ini`, for example:
 
 ```ini
 [addons.oca-web]
@@ -7537,7 +7514,7 @@ intentionally replacing an existing database or filestore.
 
 ## Database neutralization
 
-Place project-specific `.sql` scripts in `workspace/neutralize/`, with
+Place project-specific `.sql` scripts in `neutralize/`, with
 ordered filenames such as `01-project-settings.sql`. The directory starts
 empty; no project-specific SQL is executed by default. The CLI still runs
 its standard Odoo neutralization when requested. To use different or multiple
@@ -7573,6 +7550,9 @@ path = ../addons
 # Enable one section for each vendored addon source you add.
 # [addons.oca-web]
 # path = ../third-party/oca-web
+
+[neutralize]
+paths = ../neutralize
 """
     if target == "venv":
         ini += """
@@ -7594,9 +7574,8 @@ db_password = odoo
 
     files = {
         ".gitignore": """# Generated workspace files and local configuration.
-/workspace/*
-!/workspace/odoo-project-base.ini
-!/workspace/neutralize/
+/odoo-project-local.ini
+/workspace/
 
 # Python bytecode generated during development.
 __pycache__/
@@ -7605,14 +7584,13 @@ __pycache__/
         "README.md": _render_project_readme(version, target),
         "addons/.gitkeep": "",
         "third-party/.gitkeep": "",
-        "workspace/odoo-project-base.ini": ini,
-        "workspace/neutralize/.gitkeep": "",
+        "odoo-project-base.ini": ini,
+        "neutralize/.gitkeep": "",
     }
 
     # Preflight all destination paths before creating anything. Existing real
     # directories are fine, but a symlink or file at a directory path is not.
-    directories = (root, root / "addons", root / "third-party", root / "workspace",
-                   root / "workspace/neutralize")
+    directories = (root, root / "addons", root / "third-party", root / "neutralize")
     for directory in directories:
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise FileExistsError(f"Project directory path is not a real directory: {directory}")
@@ -7652,8 +7630,8 @@ def _run_init_cli(target: str, args: list[str], prog: str) -> int:
         _create_project_template(root, target, vars_overrides, ini_overrides)
     except Exception as exc:
         parser.error(str(exc))
-    _logger.info("Project initialized in %s; run setup odoo-project-base.ini from %s to provision the workspace.",
-                 root, root / "workspace")
+    _logger.info("Project initialized in %s; run setup odoo-project-base.ini -r workspace from %s to provision the workspace.",
+                 root, root)
     return 0
 
 
@@ -7670,75 +7648,24 @@ def _prepare_setup_source(
 ) -> tuple[Path, Optional[Path], list[str], Optional[str], Optional[str], bool]:
     root_override: Optional[Path] = None
     include_inis = [item for item in (getattr(args, 'include_inis', []) or []) if (item or "").strip()]
-    has_positional_ini = bool((args.ini or "").strip())
-    raw_explicit_sources = ([args.ini] if has_positional_ini else []) + include_inis
-    implicit_ini = not raw_explicit_sources
+    raw_ini = (args.ini or "").strip()
+    implicit_ini = not raw_ini
+    if implicit_ini:
+        root_override = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+        default_ini_path = root_override / _DEFAULT_PROJECT_INI_NAME
+        if not default_ini_path.is_file():
+            parser.error(f"Project configuration not found: {default_ini_path}. Specify an INI source explicitly.")
+        raw_ini = str(default_ini_path)
+
+    raw_sources = [raw_ini] + include_inis
+    source_log = "Using existing workspace configuration: %s" if implicit_ini else "Loading project configuration: %s"
     source_ini_layers: list[str] = []
     project_ini_status: Optional[str] = None
     preserved_db_name: Optional[str] = None
     source_snapshot_ready = False
 
-    if implicit_ini:
-        if args.root:
-            root_override = _validate_root_override(parser, args.root)
-        else:
-            try:
-                cwd = Path.cwd()
-            except OSError as e:
-                parser.error(f'Failed to resolve current working directory for implicit INI ROOT: {e}')
-
-            try:
-                root_override = cwd.resolve()
-            except Exception:
-                root_override = cwd.absolute()
-
-            if not root_override.is_dir():
-                parser.error(f'Current working directory for implicit INI ROOT is not a directory: {root_override}')
-
-            _logger.info(
-                'Workspace ROOT default for implicit INI (current working directory): %s',
-                root_override,
-            )
-
-        ini_path = root_override / _DEFAULT_PROJECT_INI_NAME
-        source_ini_layers = [_path_for_report(ini_path)]
-
-        try:
-            created_default_ini = not ini_path.exists()
-            if created_default_ini:
-                _logger.info("No project configuration specified.")
-                other_inis = sorted(path.name for path in root_override.iterdir()
-                                    if path.suffix.lower() == ".ini" and path.is_file())
-                if other_inis:
-                    _logger.warning(
-                        "No %s found, but other INI files exist:\n  %s\n\n"
-                        "To use another project configuration, specify its path explicitly.",
-                        _DEFAULT_PROJECT_INI_NAME, "\n  ".join(other_inis),
-                    )
-                _logger.info("Creating default workspace configuration: %s", ini_path)
-                project_ini_status = f"created and used ROOT/{_DEFAULT_PROJECT_INI_NAME}"
-            else:
-                project_ini_status = f"used existing ROOT/{_DEFAULT_PROJECT_INI_NAME}"
-                _logger.info("Using existing workspace configuration: %s", ini_path)
-            _write_default_project_ini_template(ini_path)
-
-            if vars_overrides or ini_overrides:
-                _save_workspace_ini(
-                    ini_path, ini_path, vars_overrides, ini_overrides,
-                )
-            elif created_default_ini:
-                _save_effective_ini_copy(
-                    ini_path, vars_overrides=vars_overrides, ini_overrides=ini_overrides,
-                )
-            source_snapshot_ready = bool(vars_overrides or ini_overrides or created_default_ini)
-
-        except SystemExit:
-            raise
-        except Exception as e:
-            _logger.error('%s', e)
-            raise SystemExit(1)
-    elif include_inis:
-        root_override = _workspace_root_for_explicit_sources(parser, raw_explicit_sources, args.root)
+    if include_inis:
+        root_override = root_override or _workspace_root_for_explicit_sources(parser, raw_sources, args.root)
         if root_override is None:
             parser.error("Internal error: failed to determine workspace ROOT for included INI layers.")
 
@@ -7748,19 +7675,19 @@ def _prepare_setup_source(
         default_ini_existed = default_ini_path.is_file()
         default_ini_layer_index = _explicit_source_uses_default_project_ini(
             parser,
-            raw_explicit_sources,
+            raw_sources,
             default_ini_path,
         )
         source_ini_layers = [
             _describe_cli_ini_source_for_report(parser, raw_source)
-            for raw_source in raw_explicit_sources
+            for raw_source in raw_sources
         ]
-        _logger.info("Loading project configuration: %s", source_ini_layers[0])
+        _logger.info(source_log, source_ini_layers[0])
         for source_layer in source_ini_layers[1:]:
             _logger.info("Including configuration: %s", source_layer)
         if default_ini_layer_index is not None:
             project_ini_status = (
-                f"used existing ROOT/{_DEFAULT_PROJECT_INI_NAME} as explicit source layer "
+                f"used existing ROOT/{_DEFAULT_PROJECT_INI_NAME} as source layer "
                 f"#{default_ini_layer_index}"
             )
         elif default_ini_existed:
@@ -7777,7 +7704,7 @@ def _prepare_setup_source(
         try:
             ini_path = _prepare_included_project_ini(
                 parser,
-                raw_explicit_sources,
+                raw_sources,
                 root_override,
                 vars_overrides=vars_overrides,
                 ini_overrides=ini_overrides,
@@ -7788,8 +7715,8 @@ def _prepare_setup_source(
             raise SystemExit(1)
     else:
         try:
-            git_ini_source = _parse_git_ini_source(args.ini)
-            url_ini_source = None if git_ini_source is not None else _parse_url_ini_source(args.ini)
+            git_ini_source = _parse_git_ini_source(raw_ini)
+            url_ini_source = None if git_ini_source is not None else _parse_url_ini_source(raw_ini)
         except Exception as e:
             parser.error(str(e))
 
@@ -7821,8 +7748,8 @@ def _prepare_setup_source(
             if target == "venv":
                 preserved_db_name = _existing_workspace_db_name(root_override)
             default_ini_existed = default_ini_path.is_file()
-            source_ini_layers = [_describe_cli_ini_source_for_report(parser, args.ini)]
-            _logger.info("Loading project configuration: %s", source_ini_layers[0])
+            source_ini_layers = [_describe_cli_ini_source_for_report(parser, raw_ini)]
+            _logger.info(source_log, source_ini_layers[0])
             if default_ini_existed:
                 project_ini_status = (
                     f"ignored existing ROOT/{_DEFAULT_PROJECT_INI_NAME}; "
@@ -7850,14 +7777,15 @@ def _prepare_setup_source(
                 _logger.error('%s', e)
                 raise SystemExit(1)
         else:
-            ini_path = _resolve_local_ini_path(parser, args.ini)
+            ini_path = _resolve_local_ini_path(parser, raw_ini)
             source_ini_layers = [_path_for_report(ini_path)]
-            _logger.info("Loading project configuration: %s", source_ini_layers[0])
+            _logger.info(source_log, source_ini_layers[0])
 
-            if args.root:
-                root_override = _validate_root_override(parser, args.root)
-            else:
-                _logger.info('Workspace ROOT default (INI directory): %s', ini_path.parent.resolve())
+            if not implicit_ini:
+                if args.root:
+                    root_override = _validate_root_override(parser, args.root)
+                else:
+                    _logger.info('Workspace ROOT default (INI directory): %s', ini_path.parent.resolve())
 
             effective_root = root_override or ini_path.parent.resolve()
             if target == "venv":
@@ -7930,24 +7858,6 @@ def _select_sync_targets(
 def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[str]) -> None:
     parser = build_parser(prog=f"{prog} setup", target=target, setup_command=True)
     args = parser.parse_args(argv)
-
-    # `setup ROOT` creates or reuses ROOT/odoo-project.ini, while an INI file,
-    # Git-backed INI, or URL remains an explicit project definition source.
-    source = (args.source or "").strip()
-    setup_root_raw = ""
-    args.ini = None
-    if source:
-        candidate = Path(source).expanduser()
-        if (source.startswith("git+") or "://" in source or
-                (candidate.is_file() or (not candidate.is_dir() and candidate.suffix.lower() == ".ini"))):
-            args.ini = source
-        else:
-            setup_root_raw = source
-
-    if setup_root_raw and args.root:
-        parser.error("workspace ROOT was specified both as setup ROOT and --root; use only one of them.")
-    if setup_root_raw:
-        args.root = setup_root_raw
 
     if bool(getattr(args, 'show_last_run', False)) and getattr(args, 'create_from_bundle', None):
         parser.error("--create-from-bundle cannot be used together with --show-last-run.")

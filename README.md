@@ -128,24 +128,24 @@ generated workspace files and local settings outside version control.
 my-project/
 ├── addons/                     # Custom addons (tracked)
 ├── third-party/                # Vendored external addons (tracked)
-├── workspace/
-│   ├── odoo-project-base.ini   # Shared configuration (tracked)
-│   ├── odoo-project-local.ini  # Optional local overrides (ignored)
-│   ├── odoo-project.ini        # Effective configuration (generated, ignored)
-│   └── neutralize/             # Neutralization scripts (tracked)
+├── neutralize/                 # Neutralization scripts (tracked)
+├── odoo-project-base.ini       # Shared configuration (tracked)
+├── odoo-project-local.ini      # Optional local overrides (ignored)
+├── workspace/                  # Entirely generated, ignored
+│   └── odoo-project.ini        # Effective configuration
 ├── .gitignore
 └── README.md
 ```
 
-The `init` command scaffolds this layout for both Docker and Venv workflows.
-This layout is recommended, not required. All subsequent usage examples follow
-this convention.
+The `init` command scaffolds the project for both Docker and Venv workflows;
+`setup` creates the workspace. This layout is recommended, not required.
+All subsequent usage examples follow this convention.
 
 #### Configuration layers
 
 Separating shared configuration (`odoo-project-base.ini`) from local overrides (`odoo-project-local.ini`) keeps project settings version-controlled while allowing developers to customize their environments independently.
 
-Setup combines these layers into `odoo-project.ini`, providing a single effective configuration for all subsequent workspace operations.
+Setup combines these layers into `workspace/odoo-project.ini`, providing a single effective configuration for subsequent workspace operations, including repeated setup. The workspace is generated separately from the project sources.
 
 ## 1. Docker workflow
 
@@ -153,8 +153,9 @@ Create the project, provision its workspace and start the Docker Compose environ
 
 ```bash
 odoo-compose docker init my-project
-cd my-project/workspace
-odoo-compose docker setup odoo-project-base.ini --sync
+cd my-project
+odoo-compose docker setup odoo-project-base.ini -r workspace --sync
+cd workspace
 odoo-compose docker up --build
 ```
 
@@ -170,7 +171,7 @@ Docker Compose runs both Odoo and PostgreSQL. Odoo is available at http://localh
 > By default, generated Compose services use `restart: unless-stopped`; to prevent a development stack from automatically starting after a host or Docker restart, run:
 > 
 > ```bash
-> odoo-compose docker setup --set docker:restart=no
+> odoo-compose docker setup odoo-project.ini --set docker:restart=no
 > odoo-compose docker up --build
 > ```
 
@@ -179,7 +180,7 @@ Docker Compose runs both Odoo and PostgreSQL. Odoo is available at http://localh
 Place custom modules in `addons/` (already configured by `init`). Import the
 `OCA/web` and `OCA/helpdesk` addon sources into `third-party/oca-web/` and
 `third-party/oca-helpdesk/` in the project repository, respectively. Register them
-in `workspace/odoo-project-base.ini`:
+in `odoo-project-base.ini`:
 
 ```ini
 [addons.oca-web]
@@ -196,7 +197,7 @@ see the [addon source reference](#addonsname).
 Apply the changed base INI and regenerate the Docker environment:
 
 ```bash
-odoo-compose docker setup odoo-project-base.ini --sync
+odoo-compose docker setup ../odoo-project-base.ini -r . --sync
 odoo-compose docker up --build
 ```
 
@@ -237,7 +238,7 @@ odoo_source = workspace
 Sync the Odoo source and generate the Docker artifacts:
 
 ```bash
-odoo-compose docker setup odoo-project-base.ini --sync
+odoo-compose docker setup ../odoo-project-base.ini -r . --sync
 odoo-compose docker up --build
 ```
 
@@ -248,14 +249,14 @@ The resolved Odoo source is bind-mounted read-only at `/opt/odoo`. The Odoo Pyth
 Enable Mailpit in the local Docker workflow when you need to inspect or test email without sending it to a real SMTP server. These `--set` examples update the effective configuration; keep permanent settings in the base or local INI instead:
 
 ```bash
-odoo-compose docker setup --set docker:mailpit_enabled=true
+odoo-compose docker setup odoo-project.ini --set docker:mailpit_enabled=true
 odoo-compose docker up
 ```
 
 Mailpit is available at http://localhost:8025 by default. When running multiple workspaces, override the host web UI port, for example:
 
 ```bash
-odoo-compose docker setup --set docker:mailpit_enabled=true --set docker:mailpit_webui_port=8026
+odoo-compose docker setup odoo-project.ini --set docker:mailpit_enabled=true --set docker:mailpit_webui_port=8026
 odoo-compose docker up
 ```
 
@@ -282,7 +283,7 @@ target = /mnt/exchange
 Apply the changed configuration and start the services:
 
 ```bash
-odoo-compose docker setup odoo-project-base.ini
+odoo-compose docker setup ../odoo-project-base.ini -r .
 odoo-compose docker up
 ```
 
@@ -308,7 +309,7 @@ Each option is independent and optional. If an option is missing or empty, `odoo
 Apply the updated resource limits and start the services. No image rebuild is necessary:
 
 ```bash
-odoo-compose docker setup odoo-project-base.ini
+odoo-compose docker setup ../odoo-project-base.ini -r .
 odoo-compose docker up
 ```
 
@@ -353,7 +354,7 @@ Create the project and provision its Odoo source and virtual environment:
 
 ```bash
 odoo-compose venv init my-project
-cd my-project/workspace
+cd my-project
 ```
 
 Review the generated `odoo-project-base.ini`, which includes sample local
@@ -361,15 +362,16 @@ PostgreSQL connection settings. Make sure PostgreSQL is running and the
 configured database user exists. Keep real credentials in the ignored local INI.
 
 ```bash
-odoo-compose venv setup odoo-project-base.ini --sync --create-venv
+odoo-compose venv setup odoo-project-base.ini -r workspace --sync --create-venv
+cd workspace
 odoo-compose venv run
 ```
 
 Odoo starts in the foreground with `./odoo-configs/odoo-server.conf` and is
 available at http://localhost:8069. Press `Ctrl+C` to stop it.
 
-For developer-specific overrides, add `-i odoo-project-local.ini` to the setup
-command as described under [Configuration layers](#configuration-layers).
+For developer-specific overrides, add `-i odoo-project-local.ini` to the first setup
+command from the repository root. From `workspace/`, use `-i ../odoo-project-local.ini` when reapplying the base INI.
 
 ### 2.1. Adding extra addons
 
@@ -387,7 +389,7 @@ path = ../third-party/oca-helpdesk
 Apply the changed base INI and recreate the Python environment to include their dependencies:
 
 ```bash
-odoo-compose venv setup odoo-project-base.ini --sync --create-venv
+odoo-compose venv setup ../odoo-project-base.ini -r . --sync --create-venv
 ```
 
 The selected local directories are automatically added to `addons_path`. Python
@@ -432,7 +434,7 @@ python_version = 3.11
 After changing the project file, run `odoo-compose` again from `workspace/`, including any local layers you use:
 
 ```bash
-odoo-compose venv setup odoo-project-base.ini --sync --create-venv
+odoo-compose venv setup ../odoo-project-base.ini -r . --sync --create-venv
 ```
 
 This recreates the virtual environment at `ROOT/venv` using the system Python.
@@ -502,11 +504,11 @@ from `workspace/` and rebuild dependencies:
 
 ```bash
 # Docker
-odoo-compose docker setup odoo-project-base.ini --sync
+odoo-compose docker setup ../odoo-project-base.ini -r . --sync
 odoo-compose docker up --build
 
 # Native (stop Odoo first)
-odoo-compose venv setup odoo-project-base.ini --sync --create-venv
+odoo-compose venv setup ../odoo-project-base.ini -r . --sync --create-venv
 ```
 
 ---
@@ -613,14 +615,14 @@ my-project/
 Then run the Docker workflow from the project directory:
 
 ```bash
-python odoo_compose.py docker setup --sync
+python odoo_compose.py docker setup odoo-project.ini --sync
 python odoo_compose.py docker up --build
 ```
 
 For the native venv workflow, choose the `venv` prefix:
 
 ```bash
-python odoo_compose.py venv setup --sync --create-venv
+python odoo_compose.py venv setup odoo-project.ini --sync --create-venv
 python odoo_compose.py venv run
 ```
 
@@ -654,11 +656,13 @@ Container orchestration remains with Docker Compose, and its CLI can still be us
 
 ## Commands
 
-`odoo-compose docker` operates on Docker workspaces; `odoo-compose venv` operates on native Python virtualenv workspaces. Both use `ROOT/odoo-project.ini`, but generate their own workflow artifacts.
+`odoo-compose docker` operates on Docker workspaces; `odoo-compose venv` operates on native Python virtualenv workspaces. Both use `ROOT/odoo-project.ini` by default, but generate their own workflow artifacts.
 
 Running `odoo-compose` without arguments displays help. Use `odoo-compose docker <command> --help` or `odoo-compose venv <command> --help` for command-specific help.
 
-Use `--root ROOT` to select a workspace outside the current directory where supported.
+Use `-r / --root ROOT` to select a workspace outside the current directory. For runtime commands with an optional positional `INI`, an explicit local INI selects its parent directory unless `--root` is given. Backup, restore and Restic commands keep their own positional arguments and select the workspace with `-r / --root`. For forwarded Odoo options, put the INI first (if used) and use `--` before any options that conflict with workspace flags.
+
+For example, `odoo-compose venv run workspace/odoo-project.ini` and `odoo-compose venv run -r workspace` are equivalent. A workspace directory is not a positional INI argument.
 
 ### Overview
 
@@ -721,7 +725,7 @@ Use `--root ROOT` to select a workspace outside the current directory where supp
 ### `init`
 
 Create a project repository template, including custom and vendored addon
-directories, a workspace INI, neutralization directory, `.gitignore` and README.
+directories, a base INI, neutralization directory, `.gitignore` and README.
 
 The project layout is the same for both workflows:
 
@@ -729,9 +733,8 @@ The project layout is the same for both workflows:
 my-project/
 ├── addons/                  # Custom addon sources
 ├── third-party/             # Vendored external addon sources
-├── workspace/
-│   ├── odoo-project-base.ini # Shared configuration
-│   └── neutralize/          # Project-specific neutralization SQL scripts
+├── neutralize/              # Project-specific neutralization SQL scripts
+├── odoo-project-base.ini    # Shared configuration
 ├── .gitignore
 └── README.md
 ```
@@ -739,7 +742,7 @@ my-project/
 Addons are referenced by local paths relative to `workspace/`.
 External addons can be vendored directly into `third-party/` and registered in the INI.
 
-`init` only writes the project template. It does not initialize Git, fetch
+`init` only writes the project template; the workspace is created by `setup`. It does not initialize Git, fetch
 sources, create a virtualenv, or start services.
 
 Existing directories are allowed, but initialization fails before writing if any of the generated files already exist. Existing files are never overwritten.
@@ -777,33 +780,35 @@ odoo-compose docker init [DIRECTORY] [OPTIONS]
 ```bash
 # Docker workflow:
 odoo-compose docker init my_odoo20_project --set odoo:version=20.0
-cd my_odoo20_project/workspace
-odoo-compose docker setup odoo-project-base.ini --sync
+cd my_odoo20_project
+odoo-compose docker setup odoo-project-base.ini -r workspace --sync
+cd workspace
 odoo-compose docker up --build
 
 # Native workflow (from the original directory):
 odoo-compose venv init my_odoo19_project --set odoo:version=19.0
-cd my_odoo19_project/workspace
-odoo-compose venv setup odoo-project-base.ini --sync --create-venv
+cd my_odoo19_project
+odoo-compose venv setup odoo-project-base.ini -r workspace --sync --create-venv
+cd workspace
 odoo-compose venv run
 ```
 
 ### `setup`
 
-Create or update an Odoo workspace. With an explicit INI source, `setup` materializes the effective configuration in `ROOT/odoo-project.ini` for both workflows. Without an explicit source, it uses the existing `ROOT/odoo-project.ini` or creates the default if missing, warning when other INI files exist in ROOT. Source layers are not automatically reloaded.
+Create or update an Odoo workspace. With an explicit INI source, `setup` materializes the effective configuration in `ROOT/odoo-project.ini` for both workflows. Without an explicit source, it uses the existing effective INI or fails if it is missing. Source layers are not automatically reloaded. Bundle import and last-run inspection do not require an existing INI.
 
 **Usage**
 
 ```text
-odoo-compose docker setup [ROOT|INI] [OPTIONS]
-odoo-compose venv setup [ROOT|INI] [OPTIONS]
+odoo-compose docker setup [INI] [OPTIONS]
+odoo-compose venv setup [INI] [OPTIONS]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
-<dt><code>ROOT|INI</code></dt>
-<dd><p>Optional workspace directory, existing local project INI file, Git-based INI source, or URL. A directory is created if needed; an explicitly selected local INI outside the effective configuration path is preserved. When omitted, the current directory is the workspace root unless overridden.
+<dt><code>INI</code></dt>
+<dd><p>Optional local project INI file, Git-based INI source, or URL. Defaults to an existing <code>ROOT/odoo-project.ini</code>. A local source outside the effective configuration path is preserved.
 <br><br>Git source syntax: `git+REPO_URL//PATH/TO/PROJECT.ini?ref=REF`.
 </p></dd>
 
@@ -814,11 +819,11 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 **Paths and configuration**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
-<dd><p>Workspace root. By default, uses the provided <code>ROOT</code>, the local INI's directory, or the current directory for remote/omitted INI sources. Cannot be combined with a positional workspace directory.</p></dd>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Workspace root (created if needed when provisioning from an explicit INI or bundle). Defaults to the local INI directory or the current directory without a local INI.</p></dd>
 
 <dt><code>-i</code>, <code>--include</code> <i>INI</i></dt>
-<dd><p>Include another INI layer; repeatable, with later layers taking precedence.</p></dd>
+<dd><p>Include another INI layer; repeatable, with later layers taking precedence. If the positional INI is omitted, the existing effective INI is the first layer.</p></dd>
 
 <dt><code>-e</code>, <code>--extra-var</code> <i>KEY=VALUE</i></dt>
 <dd><p>Override or inject a <code>[vars]</code> value; repeatable.</p></dd>
@@ -895,13 +900,13 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 
 ```bash
 # Docker workflow:
-odoo-compose docker setup ./odoo19
-odoo-compose docker setup ./odoo18 --set odoo:version=18.0
+odoo-compose docker setup odoo-project-base.ini -r ./odoo19
+odoo-compose docker setup odoo-project-base.ini -r ./odoo18 --set odoo:version=18.0
 odoo-compose docker setup 'https://github.com/lck/odoo-devops-tools/blob/main/examples/odoo-project.ini'
 
 # Native workflow:
-odoo-compose venv setup ./odoo19 --sync --create-venv
-odoo-compose venv setup ./odoo18 --set odoo:version=18.0 --sync-all --create-venv
+odoo-compose venv setup odoo-project-base.ini -r ./odoo19 --sync --create-venv
+odoo-compose venv setup odoo-project-base.ini -r ./odoo18 --set odoo:version=18.0 --sync-all --create-venv
 odoo-compose venv setup 'https://github.com/lck/odoo-devops-tools/blob/main/examples/odoo-project.ini'
 ```
 
@@ -917,15 +922,15 @@ Neither variant automatically synchronizes repositories.
 **Usage**
 
 ```text
-odoo-compose docker up [--root ROOT] [--build] [--recreate]
-odoo-compose venv up [--root ROOT]
+odoo-compose docker up [INI] [-r ROOT] [--build] [--recreate]
+odoo-compose venv up [INI] [-r ROOT]
 ```
 
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
-<dd><p>Select an existing workspace (default: current directory).</p></dd>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Select an existing workspace (default: INI directory or current directory).</p></dd>
 
 <dt><code>--build</code></dt>
 <dd><p>Build Docker images before starting the services (Docker only).</p></dd>
@@ -944,15 +949,15 @@ Stop the selected workspace, preserving data.
 **Usage**
 
 ```text
-odoo-compose docker down [--root ROOT]
-odoo-compose venv down [--root ROOT]
+odoo-compose docker down [INI] [-r ROOT]
+odoo-compose venv down [INI] [-r ROOT]
 ```
 
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
-<dd><p>Select an existing workspace (default: current directory).</p></dd>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Select an existing workspace (default: INI directory or current directory).</p></dd>
 </dl>
 
 ### `status`
@@ -965,15 +970,15 @@ Show runtime status without provisioning or changing the workspace.
 **Usage**
 
 ```text
-odoo-compose docker status [--root ROOT]
-odoo-compose venv status [--root ROOT]
+odoo-compose docker status [INI] [-r ROOT]
+odoo-compose venv status [INI] [-r ROOT]
 ```
 
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
-<dd><p>Select an existing workspace (default: current directory).</p></dd>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Select an existing workspace (default: INI directory or current directory).</p></dd>
 </dl>
 
 ### `run`
@@ -986,13 +991,16 @@ Run Odoo directly from the selected workspace.
 **Usage**
 
 ```text
-odoo-compose docker run [--root ROOT] [ODOO_ARGS...]
-odoo-compose venv run [--root ROOT] [ODOO_ARGS...]
+odoo-compose docker run [INI] [-r ROOT] [ODOO_ARGS...]
+odoo-compose venv run [INI] [-r ROOT] [ODOO_ARGS...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
+<dt><code>INI</code></dt>
+<dd><p>Optional local project INI (default: <code>ROOT/odoo-project.ini</code>).</p></dd>
+
 <dt><code>ODOO_ARGS...</code></dt>
 <dd><p>Additional options forwarded to Odoo.</p></dd>
 
@@ -1001,7 +1009,7 @@ odoo-compose venv run [--root ROOT] [ODOO_ARGS...]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 </dl>
@@ -1026,13 +1034,16 @@ Open an interactive Odoo shell.
 **Usage**
 
 ```text
-odoo-compose docker shell [--root ROOT] [ODOO_ARGS...]
-odoo-compose venv shell [--root ROOT] [ODOO_ARGS...]
+odoo-compose docker shell [INI] [-r ROOT] [ODOO_ARGS...]
+odoo-compose venv shell [INI] [-r ROOT] [ODOO_ARGS...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
+<dt><code>INI</code></dt>
+<dd><p>Optional local project INI (default: <code>ROOT/odoo-project.ini</code>).</p></dd>
+
 <dt><code>ODOO_ARGS...</code></dt>
 <dd><p>Additional options forwarded to Odoo.</p></dd>
 
@@ -1041,7 +1052,7 @@ odoo-compose venv shell [--root ROOT] [ODOO_ARGS...]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 </dl>
@@ -1053,13 +1064,16 @@ Update installed Odoo addons through `click-odoo-update`.
 **Usage**
 
 ```text
-odoo-compose docker update [--root ROOT] [--all] [ODOO_ARGS...]
-odoo-compose venv update [--root ROOT] [--all] [ODOO_ARGS...]
+odoo-compose docker update [INI] [-r ROOT] [--all] [ODOO_ARGS...]
+odoo-compose venv update [INI] [-r ROOT] [--all] [ODOO_ARGS...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
+<dt><code>INI</code></dt>
+<dd><p>Optional local project INI (default: <code>ROOT/odoo-project.ini</code>).</p></dd>
+
 <dt><code>ODOO_ARGS...</code></dt>
 <dd><p>Additional arguments forwarded to <code>click-odoo-update</code>.</p></dd>
 
@@ -1068,7 +1082,7 @@ odoo-compose venv update [--root ROOT] [--all] [ODOO_ARGS...]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 <dt><code>--all</code></dt>
@@ -1083,13 +1097,16 @@ Run Odoo with `--test-enable --stop-after-init` in either workflow.
 **Usage**
 
 ```text
-odoo-compose docker test [--root ROOT] [ODOO_ARGS...]
-odoo-compose venv test [--root ROOT] [ODOO_ARGS...]
+odoo-compose docker test [INI] [-r ROOT] [ODOO_ARGS...]
+odoo-compose venv test [INI] [-r ROOT] [ODOO_ARGS...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
+<dt><code>INI</code></dt>
+<dd><p>Optional local project INI (default: <code>ROOT/odoo-project.ini</code>).</p></dd>
+
 <dt><code>ODOO_ARGS...</code></dt>
 <dd><p>Odoo options, such as modules and test tags.</p></dd>
 
@@ -1098,7 +1115,7 @@ odoo-compose venv test [--root ROOT] [ODOO_ARGS...]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 </dl>
@@ -1122,8 +1139,8 @@ Create a PostgreSQL custom-format database dump.
 **Usage**
 
 ```text
-odoo-compose docker backup-db [--root ROOT] [OUTPUT]
-odoo-compose venv backup-db [--root ROOT] [OUTPUT]
+odoo-compose docker backup-db [-r ROOT] [OUTPUT]
+odoo-compose venv backup-db [-r ROOT] [OUTPUT]
 ```
 
 **Arguments**
@@ -1137,7 +1154,7 @@ odoo-compose venv backup-db [--root ROOT] [OUTPUT]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 </dl>
@@ -1166,8 +1183,8 @@ An existing target database is never replaced without `--force`.
 **Usage**
 
 ```text
-odoo-compose docker restore-db [--root ROOT] [--force] [--copy|--move] BACKUP.dump
-odoo-compose venv restore-db [--root ROOT] [--force] [--copy|--move] BACKUP.dump
+odoo-compose docker restore-db [-r ROOT] [--force] [--copy|--move] BACKUP.dump
+odoo-compose venv restore-db [-r ROOT] [--force] [--copy|--move] BACKUP.dump
 ```
 
 **Arguments**
@@ -1181,7 +1198,7 @@ odoo-compose venv restore-db [--root ROOT] [--force] [--copy|--move] BACKUP.dump
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 <dt><code>--force</code></dt>
@@ -1217,8 +1234,8 @@ Archive the selected database's filestore as a `.tar.gz` file.
 **Usage**
 
 ```text
-odoo-compose docker backup-filestore [--root ROOT] [OUTPUT]
-odoo-compose venv backup-filestore [--root ROOT] [OUTPUT]
+odoo-compose docker backup-filestore [-r ROOT] [OUTPUT]
+odoo-compose venv backup-filestore [-r ROOT] [OUTPUT]
 ```
 
 **Arguments**
@@ -1232,7 +1249,7 @@ odoo-compose venv backup-filestore [--root ROOT] [OUTPUT]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 </dl>
@@ -1244,8 +1261,8 @@ Restore the selected database's filestore from a `.tar.gz` archive. Stop Odoo be
 **Usage**
 
 ```text
-odoo-compose docker restore-filestore [--root ROOT] [--force] FILESTORE.tar.gz
-odoo-compose venv restore-filestore [--root ROOT] [--force] FILESTORE.tar.gz
+odoo-compose docker restore-filestore [-r ROOT] [--force] FILESTORE.tar.gz
+odoo-compose venv restore-filestore [-r ROOT] [--force] FILESTORE.tar.gz
 ```
 
 **Arguments**
@@ -1259,7 +1276,7 @@ odoo-compose venv restore-filestore [--root ROOT] [--force] FILESTORE.tar.gz
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 <dt><code>--force</code></dt>
@@ -1274,8 +1291,8 @@ Run Restic against the configured repository. Restic supports incremental filest
 **Usage**
 
 ```text
-odoo-compose docker restic [--root ROOT] RESTIC_COMMAND [ARGS...]
-odoo-compose venv restic [--root ROOT] RESTIC_COMMAND [ARGS...]
+odoo-compose docker restic [-r ROOT] RESTIC_COMMAND [ARGS...]
+odoo-compose venv restic [-r ROOT] RESTIC_COMMAND [ARGS...]
 ```
 
 **Arguments**
@@ -1292,7 +1309,7 @@ odoo-compose venv restic [--root ROOT] RESTIC_COMMAND [ARGS...]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 </dl>
@@ -1324,8 +1341,8 @@ Snapshots are tagged `odoo`, `filestore` and `db:<database>`. Set `RESTIC_BACKUP
 **Usage**
 
 ```text
-odoo-compose docker backup-filestore-restic [--root ROOT] [RESTIC_ARGS...]
-odoo-compose venv backup-filestore-restic [--root ROOT] [RESTIC_ARGS...]
+odoo-compose docker backup-filestore-restic [-r ROOT] [RESTIC_ARGS...]
+odoo-compose venv backup-filestore-restic [-r ROOT] [RESTIC_ARGS...]
 ```
 
 **Arguments**
@@ -1339,7 +1356,7 @@ odoo-compose venv backup-filestore-restic [--root ROOT] [RESTIC_ARGS...]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 </dl>
@@ -1362,8 +1379,8 @@ Restore the selected database's filestore from a Restic snapshot. Stop Odoo befo
 **Usage**
 
 ```text
-odoo-compose docker restore-filestore-restic [--root ROOT] [--force] [SNAPSHOT]
-odoo-compose venv restore-filestore-restic [--root ROOT] [--force] [SNAPSHOT]
+odoo-compose docker restore-filestore-restic [-r ROOT] [--force] [SNAPSHOT]
+odoo-compose venv restore-filestore-restic [-r ROOT] [--force] [SNAPSHOT]
 ```
 
 **Arguments**
@@ -1377,7 +1394,7 @@ odoo-compose venv restore-filestore-restic [--root ROOT] [--force] [SNAPSHOT]
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace.</p></dd>
 
 <dt><code>--force</code></dt>
@@ -1408,14 +1425,14 @@ For **Odoo 13.0–15.0**, it uses compatibility neutralization of scheduled acti
 **Usage**
 
 ```text
-odoo-compose docker neutralize [--root ROOT] [--dry-run [OUTPUT_DIR]]
-odoo-compose venv neutralize [--root ROOT] [--dry-run [OUTPUT_DIR]]
+odoo-compose docker neutralize [INI] [-r ROOT] [--dry-run [OUTPUT_DIR]]
+odoo-compose venv neutralize [INI] [-r ROOT] [--dry-run [OUTPUT_DIR]]
 ```
 
 **Options**
 
 <dl class="cli-reference">
-<dt><code>--root</code> <i>ROOT</i></dt>
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select a workspace outside the current directory.</p></dd>
 
 <dt><code>--dry-run</code> <i>[OUTPUT_DIR]</i></dt>
@@ -1544,7 +1561,7 @@ The following sections are supported:
 
 ### General rules
 
-- The project file can have any filename when passed explicitly as an existing file. Both workflows materialize explicit local and remote INI sources and merged include layers as `ROOT/odoo-project.ini`. Without an explicit source, `setup` uses that file or creates the default if missing (warning if other INI files exist directly in ROOT). No alternate INI is automatically selected. See [Configuration layers](#configuration-layers).
+- The project file can have any filename when passed explicitly as an existing file. Both workflows materialize explicit local and remote INI sources and merged include layers as `ROOT/odoo-project.ini`. Without an explicit source, `setup` requires an existing `ROOT/odoo-project.ini` (except bundle import and last-run inspection). No default INI is generated; use `init` to generate a base INI. See [Configuration layers](#configuration-layers).
 - INI interpolation is supported, so values such as `${odoo:version}` can be reused across sections.
 - Use `\${section:key}` for a literal `${section:key}`.
 - Multiple INI layers can be composed with `-i/--include`. Later layers override earlier layers; multi-line values are replaced as whole option values, not appended.
@@ -1772,7 +1789,7 @@ target = /mnt/exchange
 The same share can be configured through the CLI:
 
 ```bash
-odoo-compose docker setup \
+odoo-compose docker setup odoo-project.ini \
   --set docker.share.exchange:source=/mnt/nfs/exchange \
   --set docker.share.exchange:target=/mnt/exchange
 ```
