@@ -324,7 +324,8 @@ def test_neutralize_validates_all_sources_before_database_or_preview(tmp_path, t
     assert ("missing interpolation reference" if invalid == "bad_sql" else "is not a directory") in caplog.text
 
 
-def test_neutralize_preview_cannot_write_into_source_directory(tmp_path):
+def test_neutralize_preview_cannot_write_into_source_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     project(tmp_path, "[neutralize]\npaths =\n    common\n    testing\n")
     for name in ("common", "testing"):
         (tmp_path / name).mkdir()
@@ -392,3 +393,79 @@ def test_restore_database_stops_on_error(tmp_path, target, failed_step, caplog):
     assert run.call_count == (4 if failed_step == "reset" else 3)
     if failed_step == "reset":
         assert "database restored, but database identity SQL reset failed" in caplog.text
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+def test_cli_backup_restore_and_preview_paths_use_cwd(tmp_path, target, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root, "[config]\ndb_name = demo\n")
+    monkeypatch.chdir(tmp_path)
+    args = ["-r", str(root)]
+    for kind, extension in (("db", ".dump"), ("filestore", ".tar.gz")):
+        destination = Path("backups") / ("backup" + extension)
+        with patch.object(odt, "_workspace_command", return_value=b""):
+            assert odt._run_backup_restore_cli(target, "backup-" + kind, args + [str(destination)], "odoo-compose") == 0
+            assert destination.is_file()
+            assert not (root / destination).exists()
+            assert odt._run_backup_restore_cli(target, "backup-" + kind, args, "odoo-compose") == 0
+            assert list((root / "odoo-backups").glob("*" + extension))
+        restore = "_restore_database" if kind == "db" else "_restore_filestore"
+        # A same-named workspace file must not take precedence.
+        (root / destination).parent.mkdir(exist_ok=True)
+        (root / destination).touch()
+        with patch.object(odt, restore, return_value=0) as execute:
+            assert odt._run_backup_restore_cli(target, "restore-" + kind, args + [str(destination)], "odoo-compose") == 0
+            assert execute.call_args.args[5] == destination.resolve()
+            destination.unlink()
+            assert odt._run_backup_restore_cli(target, "restore-" + kind, args + [str(destination)], "odoo-compose") == 1
+            execute.assert_called_once()
+    (root / "neutralize").mkdir()
+    (root / "neutralize/01.sql").write_text("SELECT 1;", encoding="utf-8")
+    assert odt._run_neutralize_cli(target, args + ["--dry-run", "preview"], "odoo-compose") == 0
+    assert (tmp_path / "preview/01.sql").is_file()
+    assert not (root / "preview").exists()
+    assert odt._run_neutralize_cli(target, args + ["--dry-run"], "odoo-compose") == 0
+    assert (root / ".odt-env/neutralize-preview/01.sql").is_file()
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+@pytest.mark.parametrize("repository", ["backups/restic", "local:backups/restic", "sftp:user@host:/backups"])
+def test_restic_environment_paths_use_cwd(tmp_path, target, repository, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root, "[config]\ndb_name = demo\n")
+    monkeypatch.chdir(tmp_path)
+    password = tmp_path / "password.txt"
+    password.write_text("secret", encoding="utf-8")
+    monkeypatch.setenv("RESTIC_REPOSITORY", repository)
+    monkeypatch.setenv("RESTIC_PASSWORD_FILE", "password.txt")
+    monkeypatch.setenv("RESTIC_BIN", "tools/restic")
+    with patch.object(odt, "_workspace_command", return_value=b"") as run:
+        assert odt._run_backup_restore_cli(target, "restic", ["-r", str(root), "snapshots"], "odoo-compose") == 0
+    command, cwd = run.call_args.args
+    env = run.call_args.kwargs["env"]
+    expected = repository if repository.startswith("sftp:") else str((tmp_path / "backups/restic").resolve())
+    assert cwd == root.resolve()
+    assert env["RESTIC_REPOSITORY"] == expected
+    assert env["RESTIC_PASSWORD_FILE"] == str(password.resolve())
+    assert command[-1] == "snapshots"
+    if target == "venv":
+        assert command[0] == str((tmp_path / "tools/restic").resolve())
+    else:
+        assert any(str(password.resolve()) in arg for arg in command)
+        if repository.startswith("sftp:"):
+            assert f"RESTIC_REPOSITORY={expected}" in command
+        else:
+            assert any(arg.startswith(expected + ":") for arg in command)
+    assert odt.os.environ["RESTIC_REPOSITORY"] == repository
+    assert odt.os.environ["RESTIC_PASSWORD_FILE"] == "password.txt"
+
+
+def test_postgres_binary_directory_uses_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("POSTGRES_BIN", "tools/pgsql")
+    name = "psql.exe" if odt.os.name == "nt" else "psql"
+    assert odt._workspace_postgres_command("psql") == str(tmp_path.resolve() / "tools/pgsql" / name)
+    monkeypatch.delenv("POSTGRES_BIN")
+    assert odt._workspace_postgres_command("psql") == name

@@ -6078,7 +6078,7 @@ def _build_neutralize_parser(prog: str) -> argparse.ArgumentParser:
     _add_workspace_arguments(parser)
     parser.add_argument(
         "--dry-run", nargs="?", const="", default=None, metavar="OUTPUT_DIR",
-        help="Only save interpolated custom SQL to OUTPUT_DIR; default: .odt-env/neutralize-preview.",
+        help="Only save interpolated custom SQL; explicit OUTPUT_DIR is relative to the current directory; default: ROOT/.odt-env/neutralize-preview.",
     )
     return parser
 
@@ -6120,10 +6120,8 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
         ]
 
         if opts.dry_run is not None:
-            directory = Path(opts.dry_run).expanduser() if opts.dry_run else Path(".odt-env/neutralize-preview")
-            if not directory.is_absolute():
-                directory = root / directory
-            directory = directory.resolve()
+            directory = (Path(opts.dry_run).expanduser() if opts.dry_run
+                         else root / ".odt-env/neutralize-preview").resolve()
             # Preserve the old preview names for one directory. For multiple
             # directories, number files in execution order to avoid collisions.
             width = max(4, len(str(len(sql_contents))))
@@ -6164,8 +6162,7 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
             pg_execute = pg_base + ["-v", "ON_ERROR_STOP=1", "-U", "odoo", "-d", db_name]
             env = None
         else:
-            bin_dir = os.environ.get("POSTGRES_BIN", "")
-            psql = str(Path(bin_dir) / ("psql.exe" if os.name == "nt" else "psql")) if bin_dir else "psql"
+            psql = _workspace_postgres_command("psql")
             pg_query = [psql, "-X", "-d", "postgres", "-Atqc", "SELECT datname FROM pg_database"]
             pg_execute = [psql, "-X", "-v", "ON_ERROR_STOP=1", "-d", db_name]
             env = {**os.environ, **_native_pg_env(cfg)}
@@ -6264,7 +6261,7 @@ def _workspace_docker_command() -> list[str]:
 def _workspace_postgres_command(program: str) -> str:
     bin_dir = os.environ.get("POSTGRES_BIN", "")
     executable = program + (".exe" if os.name == "nt" else "")
-    return str(Path(bin_dir) / executable) if bin_dir else executable
+    return str(Path(bin_dir).expanduser().resolve() / executable) if bin_dir else executable
 
 
 def _workspace_db_command(target: str, program: str, *args: str) -> list[str]:
@@ -6286,40 +6283,59 @@ def _workspace_db_exists(target: str, root: Path, env: Optional[dict[str, str]],
     return db_name.encode("utf-8") in databases.splitlines()
 
 
-def _workspace_restic_command(target: str, root: Path, args: list[str]) -> list[str]:
-    repository = os.environ.get("RESTIC_REPOSITORY", "")
+def _workspace_restic_environment() -> dict[str, str]:
+    env = os.environ.copy()
+    repository = env.get("RESTIC_REPOSITORY", "")
     if not repository:
         raise _WorkspaceOperationError("RESTIC_REPOSITORY is not set")
-    password_file = os.environ.get("RESTIC_PASSWORD_FILE", "")
+    # Restic accepts both bare filesystem paths and the explicit local: backend.
+    if repository.startswith("local:"):
+        repository = repository[len("local:"):]
+        if not repository:
+            raise _WorkspaceOperationError("local RESTIC_REPOSITORY path is empty")
+        repository = str(Path(repository).expanduser().resolve())
+    elif Path(repository).is_absolute() or ":" not in repository:
+        repository = str(Path(repository).expanduser().resolve())
+    env["RESTIC_REPOSITORY"] = repository
+    password_file = env.get("RESTIC_PASSWORD_FILE", "")
     if password_file:
-        password_file_path = Path(password_file).expanduser().resolve()
-        if not password_file_path.is_file():
+        path = Path(password_file).expanduser().resolve()
+        if not path.is_file():
             raise _WorkspaceOperationError("RESTIC_PASSWORD_FILE does not exist")
-    elif not os.environ.get("RESTIC_PASSWORD"):
+        env["RESTIC_PASSWORD_FILE"] = str(path)
+    elif not env.get("RESTIC_PASSWORD"):
         raise _WorkspaceOperationError("set RESTIC_PASSWORD_FILE or RESTIC_PASSWORD")
+    return env
 
+
+def _workspace_restic_command(target: str, args: list[str], env: dict[str, str]) -> list[str]:
+    repository = env["RESTIC_REPOSITORY"]
+    password_file = env.get("RESTIC_PASSWORD_FILE", "")
     if target == "venv":
-        command = os.environ.get("RESTIC_BIN", "restic")
-        return [shutil.which(command) or command, *args]
+        command = env.get("RESTIC_BIN", "restic")
+        if os.path.dirname(command) or command.startswith("~"):
+            command = str(Path(command).expanduser().resolve())
+        else:
+            found = shutil.which(command)
+            if found:
+                command = str(Path(found).resolve())
+        return [command, *args]
 
     cmd = _workspace_docker_command() + [
         "compose", "run", "--rm", "--no-deps", "-T", "--user", "0:0",
         "-e", "RESTIC_CACHE_DIR=/var/lib/odoo/.cache/restic",
     ]
     # Docker Desktop requires Windows host paths to be mounted at Linux paths.
-    local_repository = (Path(repository).is_absolute() if os.name == "nt" else repository.startswith("/"))
-    if local_repository:
-        host_repo = Path(repository).expanduser().resolve()
+    if Path(repository).is_absolute():
+        host_repo = Path(repository)
         host_repo.mkdir(parents=True, exist_ok=True)
         container_repo = "/restic-repository" if os.name == "nt" else str(host_repo)
         cmd += ["-v", f"{host_repo}:{container_repo}", "-e", f"RESTIC_REPOSITORY={container_repo}"]
     else:
-        if ":" not in repository:
-            raise _WorkspaceOperationError("local RESTIC_REPOSITORY must be an absolute path")
         cmd += ["-e", f"RESTIC_REPOSITORY={repository}"]
     if password_file:
-        container_password = "/run/secrets/odt-env-restic-password" if os.name == "nt" else str(password_file_path)
-        cmd += ["-v", f"{password_file_path}:{container_password}:ro",
+        container_password = "/run/secrets/odt-env-restic-password" if os.name == "nt" else password_file
+        cmd += ["-v", f"{password_file}:{container_password}:ro",
                 "-e", f"RESTIC_PASSWORD_FILE={container_password}"]
     else:
         cmd += ["-e", "RESTIC_PASSWORD"]
@@ -6380,9 +6396,9 @@ def _build_backup_restore_parser(action: str, prog: str) -> argparse.ArgumentPar
         mode.add_argument("--copy", action="store_true", help="Regenerate database identity (default).")
         mode.add_argument("--move", action="store_true", help="Preserve database identity.")
     if action in ("backup-db", "backup-filestore"):
-        parser.add_argument("output", nargs="?", metavar="OUTPUT", help="Backup destination (default: timestamped file under odoo-backups/).")
+        parser.add_argument("output", nargs="?", metavar="OUTPUT", help="Backup destination relative to the current directory (default: timestamped file under ROOT/odoo-backups/).")
     elif action in ("restore-db", "restore-filestore"):
-        parser.add_argument("source", metavar="BACKUP", help="Path to the backup file to restore.")
+        parser.add_argument("source", metavar="BACKUP", help="Path to the backup file to restore, relative to the current directory.")
     elif action == "restore-filestore-restic":
         parser.add_argument("snapshot", nargs="?", default="latest", metavar="SNAPSHOT", help="Restic snapshot ID (default: latest).")
     elif action in ("restic", "backup-filestore-restic"):
@@ -6411,8 +6427,6 @@ def _backup_workspace_data(
 ) -> int:
     ext = ".dump" if action == "backup-db" else "_filestore.tar.gz"
     output = Path(opts.output).expanduser() if opts.output else root / "odoo-backups" / f"{db_name}_{stamp}{ext}"
-    if not output.is_absolute():
-        output = root / output
     output = output.absolute()
     if action == "backup-db":
         if target == "docker":
@@ -6539,17 +6553,18 @@ def _run_restic_operation(
         filestore: Union[str, Path],
         parser: argparse.ArgumentParser,
 ) -> int:
-    host = os.environ.get("RESTIC_HOST") or socket.getfqdn()
+    env = _workspace_restic_environment()
+    host = env.get("RESTIC_HOST") or socket.getfqdn()
     if action == "restic":
         if not opts.restic_args:
             parser.error("RESTIC_COMMAND is required")
-        command = _workspace_restic_command(target, root, opts.restic_args)
+        command = _workspace_restic_command(target, opts.restic_args, env)
     elif action == "backup-filestore-restic":
         extra_tags = (["--tag", f"backup-id:{os.environ['RESTIC_BACKUP_ID']}"]
                       if os.environ.get("RESTIC_BACKUP_ID") else [])
-        command = _workspace_restic_command(target, root, ["backup", "--host", host,
+        command = _workspace_restic_command(target, ["backup", "--host", host,
             "--tag", "odoo", "--tag", "filestore", "--tag", f"db:{db_name}",
-            *extra_tags, *opts.restic_args, str(filestore)])
+            *extra_tags, *opts.restic_args, str(filestore)], env)
     else:
         # Respect the source database name from the original backup.
         source_db = os.environ.get("RESTIC_SOURCE_DB_NAME", db_name)
@@ -6569,8 +6584,8 @@ def _run_restic_operation(
         restic_args = ["restore", f"{opts.snapshot}:{source_filestore}", "--target", path]
         if opts.snapshot == "latest":
             restic_args += ["--host", host, "--path", str(source_filestore)]
-        command = _workspace_restic_command(target, root, restic_args)
-    _workspace_command(command, root, env=os.environ.copy())
+        command = _workspace_restic_command(target, restic_args, env)
+    _workspace_command(command, root, env=env)
     _logger.info("Restic operation completed")
     return 0
 
@@ -6597,9 +6612,7 @@ def _run_backup_restore_cli(target: str, action: str, args: list[str], prog: str
             return _backup_workspace_data(target, root, db_name, env, opts, action, stamp, filestore)
 
         if action in ("restore-db", "restore-filestore"):
-            source = Path(opts.source).expanduser()
-            if not source.is_absolute():
-                source = root / source
+            source = Path(opts.source).expanduser().absolute()
             if not source.is_file():
                 raise _WorkspaceOperationError(f"backup not found: {source}")
             source = source.resolve()
@@ -7441,8 +7454,8 @@ and run the same command again."""
 and filestore:
 
 ```bash
-odoo-compose venv restore-db ./odoo-backups/backup.dump
-odoo-compose venv restore-filestore ./odoo-backups/filestore.tar.gz
+odoo-compose venv restore-db workspace/odoo-backups/backup.dump
+odoo-compose venv restore-filestore workspace/odoo-backups/filestore.tar.gz
 odoo-compose venv neutralize
 odoo-compose venv run
 ```"""
@@ -7490,8 +7503,8 @@ Keep PostgreSQL running for the restore operations:
 
 ```bash
 docker compose -f workspace/compose.yaml stop odoo
-odoo-compose docker restore-db ./odoo-backups/backup.dump
-odoo-compose docker restore-filestore ./odoo-backups/filestore.tar.gz
+odoo-compose docker restore-db workspace/odoo-backups/backup.dump
+odoo-compose docker restore-filestore workspace/odoo-backups/filestore.tar.gz
 odoo-compose docker neutralize
 docker compose -f workspace/compose.yaml up -d odoo
 ```"""
@@ -7640,7 +7653,8 @@ third-party/
 
 {restore}
 
-Backup and restore paths are relative to workspace ROOT, not the repository root.
+Explicit backup and restore paths are relative to the current directory.
+Default backups are created in `workspace/odoo-backups/`.
 Replace the example filenames with your backups. Use `--force` only when
 intentionally replacing an existing database or filestore.
 

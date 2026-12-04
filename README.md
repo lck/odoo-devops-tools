@@ -700,7 +700,9 @@ Running `odoo-compose` without arguments displays help. Use `odoo-compose docker
 
 Workspace commands with `[ROOT|INI]` accept an existing directory or local INI (`setup` also accepts remote INI sources). If omitted, the primary INI is `odoo-project.ini` in the current or explicitly selected directory. ROOT precedence is `--root`, positional directory, `[workspace] root` in the primary local INI, then the local INI directory or current directory. Two explicit directory arguments must agree. Missing configuration is an error, except for bundle import and last-run inspection. Runtime commands follow a declared ROOT to its effective INI; `setup` reapplies the source.
 
-For example, `odoo-compose venv run workspace`, `odoo-compose venv run workspace/odoo-project.ini` and `odoo-compose venv run -r workspace` are equivalent. Backup, restore and Restic commands keep their own positional arguments; `-r / --root` overrides workspace selection. Relative backup and restore paths are resolved against workspace ROOT. Put the positional directory or INI before forwarded Odoo options; use `--` before conflicting options.
+For example, `odoo-compose venv run workspace`, `odoo-compose venv run workspace/odoo-project.ini` and `odoo-compose venv run -r workspace` are equivalent. Backup, restore and Restic commands keep their own positional arguments; `-r / --root` overrides workspace selection. Put the positional directory or INI before forwarded Odoo options; use `--` before conflicting options.
+
+Explicit CLI file and directory paths are relative to the current working directory (CWD). Default backup, bundle and preview destinations remain inside workspace ROOT. INI paths follow their configuration context; arguments forwarded to Odoo or Restic are not rewritten.
 
 Unless otherwise noted, the command reference examples run directly from workspace ROOT.
 
@@ -1191,7 +1193,7 @@ odoo-compose venv backup-db [-r ROOT] [OUTPUT]
 
 <dl class="cli-reference">
 <dt><code>OUTPUT</code></dt>
-<dd><p>Optional destination; defaults to <code>ROOT/odoo-backups/&lt;database&gt;_&lt;timestamp&gt;.dump</code>.</p></dd>
+<dd><p>Optional destination relative to the current directory; defaults to <code>ROOT/odoo-backups/&lt;database&gt;_&lt;timestamp&gt;.dump</code>.</p></dd>
 
 </dl>
 
@@ -1235,7 +1237,7 @@ odoo-compose venv restore-db [-r ROOT] [--force] [--copy|--move] BACKUP.dump
 
 <dl class="cli-reference">
 <dt><code>BACKUP.dump</code></dt>
-<dd><p>Path to the PostgreSQL dump to restore.</p></dd>
+<dd><p>Path to the PostgreSQL dump to restore, relative to the current directory.</p></dd>
 
 </dl>
 
@@ -1286,7 +1288,7 @@ odoo-compose venv backup-filestore [-r ROOT] [OUTPUT]
 
 <dl class="cli-reference">
 <dt><code>OUTPUT</code></dt>
-<dd><p>Optional archive destination; defaults to <code>ROOT/odoo-backups/&lt;database&gt;_&lt;timestamp&gt;_filestore.tar.gz</code>.</p></dd>
+<dd><p>Optional archive destination relative to the current directory; defaults to <code>ROOT/odoo-backups/&lt;database&gt;_&lt;timestamp&gt;_filestore.tar.gz</code>.</p></dd>
 
 </dl>
 
@@ -1313,7 +1315,7 @@ odoo-compose venv restore-filestore [-r ROOT] [--force] FILESTORE.tar.gz
 
 <dl class="cli-reference">
 <dt><code>FILESTORE.tar.gz</code></dt>
-<dd><p>Filestore archive to restore.</p></dd>
+<dd><p>Filestore archive to restore, relative to the current directory.</p></dd>
 
 </dl>
 
@@ -1331,6 +1333,8 @@ odoo-compose venv restore-filestore [-r ROOT] [--force] FILESTORE.tar.gz
 ### `restic`
 
 Run Restic against the configured repository. Restic supports incremental filestore snapshots and deduplication.
+
+Local `RESTIC_REPOSITORY` paths (including `local:` repositories) and `RESTIC_PASSWORD_FILE` are resolved relative to CWD before execution. Remote repository URLs are passed through unchanged. In the native workflow, explicit `RESTIC_BIN` paths and the `POSTGRES_BIN` directory are also relative to CWD; when unset, the corresponding tools are found through `PATH`. Forwarded Restic arguments retain their original meaning in the external process (workspace ROOT for Venv, container context for Docker).
 
 **Usage**
 
@@ -1487,7 +1491,7 @@ odoo-compose venv neutralize [ROOT|INI] [-r ROOT] [--dry-run [OUTPUT_DIR]]
 <dd><p>Override workspace selection.</p></dd>
 
 <dt><code>--dry-run</code> <i>[OUTPUT_DIR]</i></dt>
-<dd><p>Preview interpolated custom SQL without connecting to Odoo, Docker or PostgreSQL; optional output directory.</p></dd>
+<dd><p>Preview interpolated custom SQL without connecting to Odoo, Docker or PostgreSQL; explicit output directory relative to the current directory (default: <code>ROOT/.odt-env/neutralize-preview/</code>).</p></dd>
 
 </dl>
 
@@ -1551,20 +1555,20 @@ Reapply the INI layers before running neutralization. Use `\${section:option}` t
 
 #### Restore, update and neutralize
 
-Neutralization is a separate step after restoring the database and filestore. The following examples run from the project repository root; the backup paths are relative to workspace ROOT:
+Neutralization is a separate step after restoring the database and filestore. The following examples run from the project repository root, with backups stored in the workspace:
 
 ```bash
 # Docker workflow:
 docker compose -f workspace/compose.yaml stop odoo
-odoo-compose docker restore-db --copy ./odoo-backups/production.dump
-odoo-compose docker restore-filestore ./odoo-backups/production-filestore.tar.gz
+odoo-compose docker restore-db --copy workspace/odoo-backups/production.dump
+odoo-compose docker restore-filestore workspace/odoo-backups/production-filestore.tar.gz
 odoo-compose docker update --all
 odoo-compose docker neutralize
 docker compose -f workspace/compose.yaml up -d odoo
 
 # Native workflow:
-odoo-compose venv restore-db --copy ./odoo-backups/production.dump
-odoo-compose venv restore-filestore ./odoo-backups/production-filestore.tar.gz
+odoo-compose venv restore-db --copy workspace/odoo-backups/production.dump
+odoo-compose venv restore-filestore workspace/odoo-backups/production-filestore.tar.gz
 odoo-compose venv update --all
 odoo-compose venv neutralize
 ```
