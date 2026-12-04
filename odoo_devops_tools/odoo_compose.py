@@ -42,7 +42,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
-__version__ = "1.28.0"
+__version__ = "1.28.1"
 
 _logger = logging.getLogger("odoo-compose")
 
