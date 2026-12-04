@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Allow an explicit Docker Compose project name via `[docker] project_name` to preserve existing containers and volumes.
+
 ## 1.28.0 (2026-12-04)
 
 ### Added

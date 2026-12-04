@@ -29,6 +29,38 @@ class DockerGeneration(WorkspaceTest):
             with self.subTest(image=value):
                 fails(self.invoke("docker", "setup", "--no-provisioning-log", "--set", f"docker:base_image={value}"), "Invalid option 'base_image'")
 
+    def test_explicit_compose_project_name(self):
+        self.project(DEFAULT_INI + "[docker]\nproject_name = test96\n")
+        self.setup_ws("docker")
+        compose = self.ws / "compose.yaml"
+        self.assertIn('\nname: "test96"\n', compose.read_text())
+        self.setup_ws("docker", "--sync")
+        self.assertIn('\nname: "test96"\n', compose.read_text())
+        self.assertIn("project_name = test96", (self.ws / "odoo-project.ini").read_text())
+
+    def test_compose_project_name_override_and_reset(self):
+        self.setup_ws("docker")
+        compose = self.ws / "compose.yaml"
+        default_name = re.search(r"^name: .+$", compose.read_text(), re.M)[0]
+        for name in ("my-project_2", "123", "null"):
+            with self.subTest(name=name):
+                self.setup_ws("docker", "--set", f"docker:project_name={name}")
+                self.assertIn(f'\nname: "{name}"\n', compose.read_text())
+        self.setup_ws("docker", "--set", "docker:project_name=")
+        self.assertIn(f"\n{default_name}\n", compose.read_text())
+
+    def test_invalid_compose_project_names(self):
+        self.setup_ws("docker")
+        compose = self.ws / "compose.yaml"
+        original = compose.read_bytes()
+        for name in ("Test96", "-test96", "_test96", "test.96", "test 96", "test/96", "test\nservices: {}"):
+            with self.subTest(name=name):
+                fails(self.invoke("docker", "setup", "--set", f"docker:project_name={name}"), "Invalid option 'project_name'")
+                self.assertEqual(compose.read_bytes(), original)
+        self.project(DEFAULT_INI + "[docker]\nproject_name = Test96\n")
+        fails(self.invoke("docker", "setup"), "Invalid option 'project_name'")
+        self.assertEqual(compose.read_bytes(), original)
+
     def test_invalid_docker_resources(self):
         for value in ("odoo_cpus=0", "db_cpus=-1", "mailpit_cpus=nan", "odoo_mem_limit=-1g", "db_mem_limit=0", "mailpit_mem_limit=invalid"):
             with self.subTest(value=value):

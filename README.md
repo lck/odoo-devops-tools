@@ -1579,6 +1579,7 @@ For example, `subdirectory = third-party/oca-web` in `[addons.oca-web]` selects 
 
 ### `[docker]`
 
+- `project_name` — optional Docker Compose project name. If omitted or empty, a stable, unique name is generated from the workspace path. Use lowercase letters, digits, hyphens and underscores, starting with a lowercase letter or digit.
 - `restart` — restart policy for Odoo, PostgreSQL and optional Mailpit (`no`, `always`, `unless-stopped`, or `on-failure`). Default: `unless-stopped`.
 - `base_image` — Docker image used as the base image in generated Dockerfiles. Default: `odoo:${odoo:version}`.
 - `odoo_source` — selects the Odoo source for Docker. `image` uses Odoo from `base_image`; `workspace` uses the workspace Odoo source. Default: `image`.
@@ -1590,12 +1591,15 @@ For example, `subdirectory = third-party/oca-web` in `[addons.oca-web]` selects 
 - `odoo_cpus`, `db_cpus`, `mailpit_cpus` — optional CPU limits for the respective Compose services; positive decimal CPU counts such as `0.5` or `2.0`.
 - `odoo_mem_limit`, `db_mem_limit`, `mailpit_mem_limit` — optional memory limits for the respective Compose services; positive amounts such as `256m` or `4g`.
 
+When updating an existing Docker environment, set `project_name` to its original Compose project name before running [`setup`](#setup) to keep using its existing containers and volumes. Changing the name selects a different Compose project; it does not migrate data. Docker Compose still honors its standard `COMPOSE_PROJECT_NAME` environment variable and `-p` option.
+
 Set only the limits you need. Unset or empty values impose no limit. Memory limits are hard container limits.
 
 Example:
 
 ```ini
 [docker]
+project_name = my-project
 restart = no
 postgres_version = 18
 restic_version = 0.19.1

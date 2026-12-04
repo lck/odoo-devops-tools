@@ -170,6 +170,7 @@ _INI_SET_SUPPORTED_OPTIONS = {
     },
     "neutralize": {"paths"},
     "docker": {
+        "project_name",
         "base_image",
         "odoo_source",
         "postgres_version",
@@ -311,6 +312,7 @@ class DockerShareSpec:
 
 @dataclass(frozen=True)
 class DockerConfig:
+    project_name: Optional[str] = None
     base_image: Optional[str] = None
     odoo_source: str = _DOCKER_ODOO_SOURCE_IMAGE
     postgres_version: int = _DEFAULT_DOCKER_POSTGRES_VERSION
@@ -1323,6 +1325,19 @@ def _parse_odoo_version(odoo_version: str) -> int:
     return int(match.group(1))
 
 
+def _validate_docker_project_name(value: str) -> Optional[str]:
+    name = value.strip()
+    if not name:
+        return None
+    if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) is None:
+        raise Exception(
+            "Invalid option 'project_name' in section [docker] "
+            "(expected lowercase letters, digits, hyphens and underscores, "
+            "starting with a lowercase letter or digit)."
+        )
+    return name
+
+
 def _validate_docker_image(value: str, option: str) -> str:
     image = (value or "").strip()
     # This value is embedded directly into Dockerfile FROM instructions.
@@ -1712,7 +1727,7 @@ def _parse_docker_config(
                     "Supported options: base_image, mailpit_enabled, mailpit_version, "
                     "mailpit_webui_port, odoo_source, postgres_version, restic_version, "
                     "odoo_cpus, odoo_mem_limit, db_cpus, db_mem_limit, "
-                    "mailpit_cpus, mailpit_mem_limit, restart."
+                    "mailpit_cpus, mailpit_mem_limit, project_name, restart."
                 )
 
         base_image = (
@@ -1726,6 +1741,7 @@ def _parse_docker_config(
             else _DOCKER_ODOO_SOURCE_IMAGE
         )
         docker = DockerConfig(
+            project_name=_validate_docker_project_name(cp.get("docker", "project_name", fallback="")),
             base_image=base_image,
             odoo_source=odoo_source,
             postgres_version=(
@@ -3245,7 +3261,11 @@ def render_docker_compose(layout: Layout, cfg: ProjectConfig) -> str:
     if cfg.docker.odoo_mem_limit is not None:
         odoo_resources += f"    mem_limit: {cfg.docker.odoo_mem_limit}\n"
 
-    project_name = _generated_workspace_db_name(layout.root).replace("_", "-")
+    project_name = (
+        _yaml_quote_scalar(cfg.docker.project_name)
+        if cfg.docker.project_name is not None
+        else _generated_workspace_db_name(layout.root).replace("_", "-")
+    )
     return f"""name: {project_name}
 
 services:
