@@ -593,8 +593,8 @@ def _render_resolved_ini(
         rendered.add_section(section)
         for option in _explicit_ini_keys(cp, section):
             value = cp.get(section, option, raw=False)
-            if redact and _is_sensitive_key(option):
-                value = "******"
+            if redact:
+                value = _redact_value(option, value)
             if escape_references:
                 # This INI may be reloaded: a resolved literal ${...} must not
                 # become a new reference. Backslashes before it must round-trip.
@@ -645,22 +645,21 @@ def _is_sensitive_key(key: str) -> bool:
 
 
 def _redact_url_secret(value: str) -> str:
-    try:
-        parsed = urlparse(value)
-    except Exception:
-        return value
+    # Match userinfo in URLs embedded in Git output, CLI arguments and errors.
+    # The username can itself be an access token, so mask all userinfo.
+    return re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s?#<>"]+@',
+                  r"\g<1>******@", value)
 
-    if not parsed.scheme or not parsed.netloc or parsed.password is None:
-        return value
 
-    username = unquote(parsed.username or "")
-    hostname = parsed.hostname or ""
-    host = hostname
-    if parsed.port is not None:
-        host = f"{host}:{parsed.port}"
+def _redact_log_record(record: logging.LogRecord) -> bool:
+    message = record.getMessage()
+    redacted = _redact_url_secret(message)
+    if redacted != message:
+        record.msg, record.args = redacted, ()
+    return True
 
-    netloc = f"{username}:******@{host}" if username else f"******@{host}"
-    return urlunparse(parsed._replace(netloc=netloc))
+
+_logger.addFilter(_redact_log_record)
 
 
 def _redact_value(key: str, value: Any) -> Any:
@@ -734,7 +733,10 @@ def _redact_cli_args(argv: list[str]) -> list[str]:
             redacted.append(f"--set={_redact_cli_assignment(raw, sectioned=True)}")
             continue
 
-        # argparse accepts the short option value as either '-S value' or '-Svalue'.
+        # argparse accepts short option values without a separating space.
+        if arg.startswith("-e") and arg != "-e":
+            redacted.append(f"-e{_redact_cli_assignment(arg[2:])}")
+            continue
         if arg.startswith("-S") and arg != "-S":
             raw = arg[2:]
             redacted.append(f"-S{_redact_cli_assignment(raw, sectioned=True)}")
@@ -1294,9 +1296,8 @@ def _read_ini(
             cp.add_section("vars")
 
         for key, value in vars_overrides.items():
-            opt_l = key.lower()
             if log_overrides:
-                log_value = "******" if any(k in opt_l for k in _SENSITIVE_KEYS) else value
+                log_value = _redact_value(key, value)
                 _logger.info("Applying CLI override to [vars].%s=%s", key, log_value)
             cp.set("vars", key, value)
 
@@ -1304,7 +1305,7 @@ def _read_ini(
         for section, options in ini_overrides.items():
             for key, value in options.items():
                 if log_overrides:
-                    log_value = "******" if _is_sensitive_key(key) else value
+                    log_value = _redact_value(key, value)
                     _logger.info("Applying CLI override to [%s].%s=%s", section, key, log_value)
                 cp.set(section, key, value)
 
@@ -2246,13 +2247,22 @@ def _run(cmd: list[str], cwd: Optional[Path] = None) -> str:
         run_cmd.insert(4, "--progress")
     if is_git:
         _logger.info("git: %s (cwd=%s)", " ".join(run_cmd), str(cwd) if cwd else "<cwd>")
-    p = subprocess.run(
-        run_cmd,
-        cwd=str(cwd) if cwd else None,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=None if show_progress else subprocess.PIPE,
-    )
+    if show_progress:
+        # Stream sanitized stderr, including errors from credential-bearing remotes.
+        # A temporary stdout file avoids pipe deadlocks while consuming stderr.
+        with tempfile.TemporaryFile(mode="w+t", errors="replace") as stdout:
+            with subprocess.Popen(run_cmd, cwd=cwd, stdout=stdout,
+                                  stderr=subprocess.PIPE, text=True, errors="replace") as process:
+                for line in process.stderr:
+                    sys.stderr.write(_redact_url_secret(line))
+                    sys.stderr.flush()
+                returncode = process.wait()
+            stdout.seek(0)
+            out = stdout.read()
+        p = subprocess.CompletedProcess(run_cmd, returncode, out, None)
+    else:
+        p = subprocess.run(run_cmd, cwd=cwd, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     out = (p.stdout or "").strip()
     err = (p.stderr or "").strip()
@@ -2262,7 +2272,7 @@ def _run(cmd: list[str], cwd: Optional[Path] = None) -> str:
         if err:
             _logger.info("git stderr: %s", err)
     if p.returncode != 0:
-        raise Exception(f"Command failed: {' '.join(cmd)} {p.stdout or ''} {p.stderr or ''}")
+        raise Exception(_redact_url_secret(f"Command failed: {' '.join(cmd)} {p.stdout or ''} {p.stderr or ''}"))
     return out
 
 
@@ -3235,7 +3245,10 @@ def render_docker_compose(layout: Layout, cfg: ProjectConfig) -> str:
     if cfg.docker.odoo_mem_limit is not None:
         odoo_resources += f"    mem_limit: {cfg.docker.odoo_mem_limit}\n"
 
-    return f"""services:
+    project_name = _generated_workspace_db_name(layout.root).replace("_", "-")
+    return f"""name: {project_name}
+
+services:
   db:
     image: postgres:{cfg.docker.postgres_version}
     restart: {restart_value}
@@ -3828,7 +3841,7 @@ def _portable_project_ini(
                 value = ""
             elif section == "config" and option == "data_dir":
                 value = ""
-            portable.set(section, option, value)
+            portable.set(section, option, _escape_ini_references(value))
 
     portable.add_section("odoo")
     portable.set("odoo", "version", cfg.odoo.version)
@@ -3840,7 +3853,7 @@ def _portable_project_ini(
         portable.add_section(section)
         # Bundled sources become local paths; select the addon directory directly.
         addon_path = PurePosixPath("odoo-addons") / safe_name / spec.subdirectory
-        portable.set(section, "path", addon_path.as_posix())
+        portable.set(section, "path", _escape_ini_references(addon_path.as_posix()))
 
     buf = io.StringIO()
     portable.write(buf)
@@ -4024,6 +4037,7 @@ def create_workspace_bundle(
                     arcname = path.relative_to(staging_root).as_posix()
                     if path.is_dir():
                         arcname = f"{arcname}/"
+                    _validate_bundle_member(zipfile.ZipInfo(arcname))
                     archive.write(path, arcname)
 
         os.replace(temporary_output, output_path)
@@ -4041,11 +4055,21 @@ def create_workspace_bundle(
 def _validate_bundle_member(info: zipfile.ZipInfo) -> PurePosixPath:
     raw_name = info.filename
     # ZipInfo normalizes backslashes on Windows; validate the original name too.
-    if not raw_name or "\\" in info.orig_filename or raw_name.startswith("/"):
+    if (not raw_name or "\\" in info.orig_filename or "\x00" in info.orig_filename
+            or raw_name.startswith("/")):
         raise Exception(f"Unsafe path in workspace bundle: {info.orig_filename!r}")
 
+    parts = raw_name.removesuffix("/").split("/")
+    # Reject drive-qualified paths, NTFS alternate streams, device names and
+    # ambiguous Windows components even when validating on another platform.
+    if any(not part or part in {".", ".."} or part.endswith((".", " "))
+           or re.search(r'[<>:"|?*\x00-\x1f]', part)
+           or re.fullmatch(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
+                           part.split(".", 1)[0].rstrip(" "), re.IGNORECASE)
+           for part in parts):
+        raise Exception(f"Unsafe path in workspace bundle: {raw_name!r}")
     path = PurePosixPath(raw_name)
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+    if path.is_absolute():
         raise Exception(f"Unsafe path in workspace bundle: {raw_name!r}")
     if path.parts[0] not in _BUNDLE_ALLOWED_TOP_LEVEL:
         raise Exception(f"Unsupported top-level path in workspace bundle: {raw_name!r}")
@@ -4111,17 +4135,20 @@ def _extract_bundle_to_staging(
     for info in archive.infolist():
         path = _validate_bundle_member(info)
         normalized = path.as_posix().rstrip("/")
-        if normalized in seen:
+        key = normalized.casefold() if sys.platform.startswith("win") else normalized
+        if key in seen:
             raise Exception(f"Duplicate path in workspace bundle: {normalized}")
-        seen.add(normalized)
+        seen.add(key)
 
         target = staging_root.joinpath(*path.parts)
+        if not _is_path_within(target, staging_root):
+            raise Exception(f"Unsafe path in workspace bundle: {normalized!r}")
         if info.is_dir():
             target.mkdir(parents=True, exist_ok=True)
             continue
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        with archive.open(info, "r") as source, target.open("wb") as destination:
+        with archive.open(info, "r") as source, target.open("xb") as destination:
             shutil.copyfileobj(source, destination)
 
         unix_mode = stat.S_IMODE(info.external_attr >> 16)
@@ -5014,7 +5041,7 @@ def sync_project(
         record["finished_at"] = _utc_now_iso()
         record["error"] = {
             "type": type(e).__name__,
-            "message": str(e),
+            "message": _redact_url_secret(str(e)),
         }
         try:
             cfg = load_project_config(
@@ -5371,7 +5398,7 @@ def _parse_remote_ini_sources(
         git_ini_source = _parse_git_ini_source(raw_ini)
         url_ini_source = None if git_ini_source is not None else _parse_url_ini_source(raw_ini)
     except Exception as e:
-        parser.error(str(e))
+        parser.error(_redact_url_secret(str(e)))
     return git_ini_source, url_ini_source
 
 
@@ -7456,6 +7483,7 @@ and filestore:
 ```bash
 odoo-compose venv restore-db workspace/odoo-backups/backup.dump
 odoo-compose venv restore-filestore workspace/odoo-backups/filestore.tar.gz
+odoo-compose venv update --all
 odoo-compose venv neutralize
 odoo-compose venv run
 ```"""
@@ -7505,6 +7533,7 @@ Keep PostgreSQL running for the restore operations:
 docker compose -f workspace/compose.yaml stop odoo
 odoo-compose docker restore-db workspace/odoo-backups/backup.dump
 odoo-compose docker restore-filestore workspace/odoo-backups/filestore.tar.gz
+odoo-compose docker update --all
 odoo-compose docker neutralize
 docker compose -f workspace/compose.yaml up -d odoo
 ```"""
@@ -7716,7 +7745,8 @@ paths = ${{project}}/neutralize
 # data_dir = ${workspace}/odoo-data
 db_host = 127.0.0.1
 db_port = 5432
-db_name = odoo_dev
+# Optional: setup generates a workspace-specific database name by default.
+# db_name = my_database
 db_user = odoo
 db_password = odoo
 """
@@ -7896,7 +7926,7 @@ def _prepare_setup_source(
             git_ini_source = _parse_git_ini_source(raw_ini)
             url_ini_source = None if git_ini_source is not None else _parse_url_ini_source(raw_ini)
         except Exception as e:
-            parser.error(str(e))
+            parser.error(_redact_url_secret(str(e)))
 
         if git_ini_source is not None or url_ini_source is not None:
             source_kind = "Git" if git_ini_source is not None else "URL"
@@ -8044,7 +8074,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         vars_overrides = _parse_cli_vars(getattr(args, 'extra_vars', []) or [])
         ini_overrides = _parse_cli_ini_overrides(getattr(args, 'ini_overrides', []) or [])
     except Exception as e:
-        parser.error(str(e))
+        parser.error(_redact_url_secret(str(e)))
 
     if create_from_bundle_raw:
         non_config_sections = sorted(section for section in ini_overrides if section != "config")

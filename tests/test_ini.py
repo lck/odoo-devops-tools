@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
+from pathlib import Path
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
@@ -573,3 +575,20 @@ def test_local_path_rejects_subdirectory_override(tmp_path):
     fails(cli("docker", "setup", tmp_path / "odoo-project.ini", "--root", tmp_path,
               "--set", "addons.company:subdirectory=src/addons",
               "--no-provisioning-log"), "'subdirectory' can only be used with 'repo'")
+
+
+def test_git_url_credentials_are_redacted_from_logs_and_reports(tmp_path):
+    project = tmp_path / "project"
+    ok(cli("docker", "init", project))
+    urls = ("https://audit-user:private-password@example.com/odoo.git",
+            "https://private-token@example.com/addons.git")
+    output = ok(cli("docker", "setup", "--set", f"odoo:repo={urls[0]}",
+                    f"-emirror={urls[1]}", cwd=project))
+    state = project / "workspace/.odt-env"
+    report = json.loads((state / "last-provisioning.json").read_text(encoding="utf-8"))
+    resolved = Path(report["artifacts"]["resolved_ini"]).read_text(encoding="utf-8")
+    for text in (output, json.dumps(report), resolved):
+        assert all(secret not in text for secret in ("audit-user", "private-password", "private-token"))
+        assert "https://******@example.com/" in text
+    effective = (project / "workspace/odoo-project.ini").read_text(encoding="utf-8")
+    assert all(url in effective for url in urls)  # Actual configuration is not altered.

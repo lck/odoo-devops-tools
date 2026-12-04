@@ -10,6 +10,7 @@ import unittest
 
 import pytest
 
+from odoo_devops_tools import odoo_compose as odt
 from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok
 from tests.conftest import command, windows_native_available
 from tests.integration_support import (
@@ -160,6 +161,14 @@ def test_real_windows_native_workflow(monkeypatch):
     assert pg_dump, "PostgreSQL binaries must be on PATH in Windows CI"
     monkeypatch.setenv("POSTGRES_BIN", str(Path(pg_dump).parent))
     run_scenario(native)
+
+
+def test_native_explicit_database_name_still_supported(tmp_path):
+    project = tmp_path / "project"
+    ok(cli("venv", "init", project, "--set", "config:db_name=custom_db"))
+    ok(cli("venv", "setup", cwd=project))
+    cfg = odt.load_project_config(project / "workspace/odoo-project.ini", log_resolved=False)
+    assert cfg.config["db_name"] == "custom_db"
 
 
 if __name__ == "__main__":

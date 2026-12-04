@@ -2,6 +2,7 @@
 
 import configparser
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -124,6 +125,77 @@ def test_bundle_preserves_subdirectory_and_source_root(tmp_path):
     conf = configparser.ConfigParser()
     conf.read(imported / "odoo-configs/odoo-server.conf", encoding="utf-8")
     assert str(modules) in conf.get("options", "addons_path").split(",")
+
+
+@pytest.mark.parametrize("name", [
+    "odoo/C:outside.txt", "odoo/file.txt:stream", "odoo/dir/D:/outside.txt",
+    "odoo/CON", "odoo/dir/nul.txt", "odoo/COM¹.txt", "odoo/LPT9",
+    "odoo/trailing.", "odoo/trailing ", "odoo/a?b", "odoo/a\x00b",
+    "odoo/a/../outside", "odoo//x", "odoo/./x", "odoo\\x",
+])
+def test_bundle_rejects_unsafe_windows_and_ambiguous_paths(name):
+    with pytest.raises(Exception, match="Unsafe path"):
+        odt._validate_bundle_member(zipfile.ZipInfo(name))
+
+
+def test_bundle_extraction_checks_resolved_destination(tmp_path):
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (staging / "odoo").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Directory symlinks unavailable")
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("odoo/file.txt", "unsafe")
+    with zipfile.ZipFile(data) as archive:
+        with pytest.raises(Exception, match="Unsafe path"):
+            odt._extract_bundle_to_staging(archive, staging)
+    assert not list(outside.iterdir())
+
+
+def test_bundle_extraction_rejects_case_collision_on_windows(tmp_path, monkeypatch):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("odoo/File.txt", "first")
+        archive.writestr("odoo/file.txt", "second")
+    monkeypatch.setattr(odt.sys, "platform", "win32")
+    with zipfile.ZipFile(data) as archive:
+        with pytest.raises(Exception, match="Duplicate path"):
+            odt._extract_bundle_to_staging(archive, tmp_path)
+
+
+def test_portable_bundle_preserves_literal_ini_references(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    ini = workspace / "odoo-project.ini"
+    ini.write_text(r"""[odoo]
+version = 19.0
+
+[vars]
+literal = \${missing}
+slash = \\\${missing}
+
+[config]
+db_password = secret
+""", encoding="utf-8")
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    layout = odt.Layout.from_root(workspace)
+    layout.odoo_dir.mkdir()
+    (layout.odoo_dir / "odoo-bin").touch()
+    layout.wheelhouse_dir.mkdir()
+    (layout.wheelhouse_dir / "all-requirements.lock.txt").touch()
+    bundle = odt.create_workspace_bundle(layout=layout, cfg=cfg, ini_path=ini,
+        output_path=tmp_path / "bundle.zip", vars_overrides=None, ini_overrides=None, allow_dirty=False)
+    imported, _ = odt.extract_workspace_bundle(bundle, tmp_path / "imported")
+    original = odt._read_ini(ini, log_overrides=False)
+    restored = odt._read_ini(imported, log_overrides=False)
+    for key in ("literal", "slash"):
+        assert restored.get("vars", key) == original.get("vars", key)
+    assert restored.get("vars", "literal") == "${missing}"
+    assert restored.get("config", "db_password") == ""
 
 
 if __name__ == "__main__":

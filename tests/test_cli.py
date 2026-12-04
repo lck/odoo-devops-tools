@@ -7,6 +7,9 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
+from odoo_devops_tools import odoo_compose as odt
 from tests.common import WorkspaceTest, cli, fails, ok, run
 
 
@@ -215,3 +218,28 @@ class CLIContract(WorkspaceTest):
         fails(cli("venv", "init", self.ws), "not a real directory")
         self.assertEqual(list(outside.iterdir()), [])
         self.assertFalse((self.ws / "README.md").exists())
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_project_identity_is_unique_and_stable(tmp_path, workflow):
+    identities = []
+    for name in ("one", "two"):
+        project = tmp_path / name
+        ok(cli(workflow, "init", project))
+        source = project / "odoo-project.ini"
+        original = source.read_bytes()
+        root = project / "workspace"
+
+        def identity():
+            if workflow == "docker":
+                compose = (root / "compose.yaml").read_text(encoding="utf-8")
+                return re.search(r"^name: ([a-z0-9][a-z0-9_-]*)$", compose, re.M)[1]
+            return odt.load_project_config(root / "odoo-project.ini", log_resolved=False).config["db_name"]
+
+        ok(cli(workflow, "setup", cwd=project))
+        first = identity()
+        ok(cli(workflow, "setup", cwd=project))
+        assert identity() == first
+        assert source.read_bytes() == original
+        identities.append(first)
+    assert identities[0] != identities[1]
