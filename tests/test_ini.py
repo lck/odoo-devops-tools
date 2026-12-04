@@ -138,6 +138,113 @@ class IniSourceTests(WorkspaceTest):
                 self.assertIn("label = base", effective.read_text(encoding="utf-8"))
                 self.assertNotIn("[workspace]", effective.read_text(encoding="utf-8"))
 
+    def test_builtin_path_variables_in_setup_and_runtime(self):
+        invocation = self.root / "invocation"
+        invocation.mkdir()
+        for workflow in ("docker", "venv"):
+            with self.subTest(workflow=workflow):
+                project = self.root / (workflow + " project")
+                (project / "addons").mkdir(parents=True)
+                scripts = project / "neutralize"
+                scripts.mkdir()
+                (scripts / "01.sql").write_text("SELECT ${vars:origin};", encoding="utf-8")
+                source = self.project(DEFAULT_INI +
+                    "[workspace]\nroot = ${cwd}/work\n"
+                    "[addons.custom]\npath = ${project}/addons\n"
+                    "[vars]\nproject = cannot-shadow-builtin\n"
+                    "origin = ${project}\nworking = ${cwd}\n"
+                    "literal = \\${project}\n"
+                    "[neutralize]\npaths = ${project}/neutralize\n"
+                    "[config]\ndb_name = test_db\n", where=project)
+                original = source.read_bytes()
+                include = self.root / "include.ini"
+                include.write_text("[workspace]\nroot = ignored\n[vars]\n"
+                                   "actual_root = ${workspace}\n"
+                                   "nested = ${vars:origin}\n", encoding="utf-8")
+                workspace = self.root / (workflow + " workspace")
+                output = ok(cli(workflow, "setup", source, "-i", include, "-r", workspace,
+                                "-e", "origin=${project}", "-S", "config:data_dir=${workspace}/data",
+                                cwd=invocation))
+                for name, value in (("workspace", workspace), ("project", project), ("cwd", invocation)):
+                    self.assertIn(f"${{{name}}}: {value.resolve()}", output)
+                effective = workspace / "odoo-project.ini"
+                cp = odt._read_ini(effective)
+                self.assertEqual(cp.get("vars", "origin"), str(project.resolve()))
+                self.assertEqual(cp.get("vars", "nested"), str(project.resolve()))
+                self.assertEqual(cp.get("vars", "working"), str(invocation.resolve()))
+                self.assertEqual(cp.get("vars", "actual_root"), str(workspace.resolve()))
+                self.assertEqual(cp.get("vars", "literal"), "${project}")
+                self.assertEqual(cp.get("vars", "project"), "cannot-shadow-builtin")
+                self.assertEqual(cp.get("vars", "nested", raw=True), "${vars:origin}")
+                self.assertEqual(os.path.normpath(cp.get("addons.custom", "path")), str((project / "addons").resolve()))
+                self.assertEqual(os.path.normpath(cp.get("config", "data_dir")), str((workspace / "data").resolve()))
+                self.assertFalse(cp.has_section("workspace"))
+                self.assertEqual(source.read_bytes(), original)
+                ok(cli(workflow, "neutralize", workspace, "--dry-run", cwd=self.root))
+                preview = workspace / ".odt-env/neutralize-preview/01.sql"
+                self.assertEqual(preview.read_text(encoding="utf-8"),
+                                 "SELECT " + odt._neutralize_sql_literal(str(project.resolve())) + ";")
+                before = effective.read_bytes()
+                ok(cli(workflow, "setup", workspace, cwd=self.root))
+                self.assertEqual(before, effective.read_bytes())
+                # ${cwd} can also select ROOT, without a CLI override.
+                ok(cli(workflow, "setup", source, cwd=invocation))
+                cp = odt._read_ini(invocation / "work/odoo-project.ini")
+                self.assertEqual(cp.get("vars", "origin"), str(project.resolve()))
+                self.assertFalse((project / "ignored").exists())
+
+    def test_builtin_project_root_and_circular_workspace_reference(self):
+        project = self.root / "project"
+        source = self.project(DEFAULT_INI + "[workspace]\nroot = ${project}/work\n"
+                              "[vars]\nactual = ${workspace}\n", where=project)
+        ok(cli("docker", "setup", source, cwd=self.ws))
+        effective = project / "work/odoo-project.ini"
+        self.assertEqual(odt._read_ini(effective).get("vars", "actual"), str(effective.parent.resolve()))
+        source.write_text(DEFAULT_INI + "[workspace]\nroot = ${workspace}/nested\n", encoding="utf-8")
+        fails(cli("docker", "setup", source), "Built-in variable ${workspace} is unavailable")
+        # Explicit ROOT bypasses the ignored routing expression.
+        ok(cli("docker", "setup", source, "-r", self.ws))
+        self.assertFalse(odt._read_ini(self.ws / "odoo-project.ini").has_section("workspace"))
+
+    def test_builtin_variables_in_local_ini_without_separate_workspace(self):
+        path = self.project(DEFAULT_INI + "[vars]\nwhere = ${cwd}\n"
+                            "same = ${workspace}\nsource = ${project}\n"
+                            "literal = \\${project}\n"
+                            "nested_literal = \\${outer${project}}\n")
+        ok(cli("docker", "setup", path, cwd=self.root))
+        cp = odt._read_ini(path)
+        self.assertEqual(cp.get("vars", "where"), str(self.root.resolve()))
+        self.assertEqual(cp.get("vars", "source"), str(self.ws.resolve()))
+        self.assertEqual(cp.get("vars", "same"), str(self.ws.resolve()))
+        self.assertEqual(cp.get("vars", "literal"), "${project}")
+        self.assertEqual(cp.get("vars", "nested_literal"), "${outer${project}}")
+        before = path.read_bytes()
+        output = ok(cli("docker", "setup", cwd=self.ws))
+        self.assertNotIn("Saved effective configuration:", output)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_builtin_variables_in_remote_primary_ini(self):
+        repository = self.root / "ini-repo"
+        repository.mkdir()
+        git(repository, "init", "-q", "-b", "main")
+        ini = repository / "project.ini"
+        ini.write_text(DEFAULT_INI + "[vars]\nwhere = ${workspace}\ninvocation = ${cwd}\n", encoding="utf-8")
+        git(repository, "add", ".")
+        git(repository, "commit", "-qm", "paths")
+        url = "git+" + repository.resolve().as_uri() + "//project.ini?ref=main"
+        output = ok(cli("docker", "setup", url, "-r", self.ws, cwd=self.root))
+        self.assertIn("${project}: <unavailable>", output)
+        cp = odt._read_ini(self.ws / "odoo-project.ini")
+        self.assertEqual(cp.get("vars", "where"), str(self.ws.resolve()))
+        self.assertEqual(cp.get("vars", "invocation"), str(self.root.resolve()))
+        effective = self.ws / "odoo-project.ini"
+        before = effective.read_bytes()
+        ini.write_text(DEFAULT_INI + "[vars]\nwhere = ${project}\n", encoding="utf-8")
+        git(repository, "add", ".")
+        git(repository, "commit", "-qm", "unavailable project")
+        fails(cli("docker", "setup", url, "-r", self.ws), "Built-in variable ${project} is unavailable")
+        self.assertEqual(effective.read_bytes(), before)
+
     def test_declared_workspace_root_same_file_and_absolute_path(self):
         for workflow in ("docker", "venv"):
             with self.subTest(workflow=workflow):

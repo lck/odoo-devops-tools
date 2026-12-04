@@ -203,6 +203,9 @@ _NATIVE_RUNTIME_STATE = "odoo-process.json"
 _NATIVE_RUNTIME_LOCK = "odoo-process.lock"
 _NATIVE_RUNTIME_LOG = "odoo-up.log"
 
+_INI_PATH_VARIABLES = ("workspace", "project", "cwd")
+_INI_REFERENCE = re.compile(r"(\\*)\$\{([^}]+)\}")
+
 _LIFECYCLE_COMMANDS = ("up", "down", "status")
 _ODOO_COMMANDS = ("run", "shell", "update", "test")
 
@@ -397,9 +400,21 @@ def _explicit_ini_keys(cp: configparser.ConfigParser, section: str) -> Iterable[
     return cp._sections.get(section, {}).keys()
 
 
+def _ini_path_variables(project: Optional[Path], workspace: Optional[Path]) -> dict[str, str]:
+    """Absolute paths for the primary local INI and the selected workspace."""
+    values = {"cwd": str(Path.cwd().resolve())}
+    if project is not None:
+        values["project"] = str(project.resolve())
+    if workspace is not None:
+        values["workspace"] = str(workspace.resolve())
+    return values
+
+
 class _IniInterpolation(configparser.ExtendedInterpolation):
-    """Interpolate ${section:option}; literal dollars need no escaping.
-    """
+    """Interpolate INI options and reserved path variables; allow literal dollars."""
+
+    def __init__(self, path_variables: Optional[dict[str, str]] = None):
+        self.path_variables = path_variables or {}
 
     def before_set(self, parser, section, option, value):
         # Literal '$' and '$$' are permitted in every INI value.
@@ -443,6 +458,14 @@ class _IniInterpolation(configparser.ExtendedInterpolation):
             try:
                 if len(path) == 1:
                     opt = parser.optionxform(path[0])
+                    if opt in _INI_PATH_VARIABLES:
+                        if opt not in self.path_variables:
+                            raise configparser.InterpolationSyntaxError(
+                                option, section, f"Built-in variable ${{{opt}}} is unavailable in this context."
+                            )
+                        # A filesystem path is literal, even if it contains '${'.
+                        accum.append(self.path_variables[opt])
+                        continue
                     value = map[opt]
                 elif len(path) == 2:
                     sect = path[0]
@@ -556,6 +579,10 @@ def _rmtree(path: Path) -> None:
     shutil.rmtree(path, onerror=onerror)
 
 
+def _escape_ini_references(value: str) -> str:
+    return re.sub(r"(\\*)\$\{", lambda m: "\\" * (2 * len(m.group(1)) + 1) + "${", value)
+
+
 def _render_resolved_ini(
         cp: configparser.ConfigParser, *, redact: bool = False, escape_references: bool = False,
 ) -> str:
@@ -571,11 +598,7 @@ def _render_resolved_ini(
             if escape_references:
                 # This INI may be reloaded: a resolved literal ${...} must not
                 # become a new reference. Backslashes before it must round-trip.
-                value = re.sub(
-                    r"(\\*)\$\{",
-                    lambda m: "\\" * (2 * len(m.group(1)) + 1) + "${",
-                    value,
-                )
+                value = _escape_ini_references(value)
             rendered.set(section, option, value)
 
     buf = io.StringIO()
@@ -840,15 +863,6 @@ def _copy_source_ini_for_manifest(layout: Layout, run_id: str, ini_path: Path) -
     return source_ini_path
 
 
-def _save_remote_ini_source_copy(ini_path: Path) -> Path:
-    """Keep the original downloaded/copied remote INI under ROOT/.odt-env."""
-    root = ini_path.parent
-    source_ini_path = root / ".odt-env" / "last-source-project.ini"
-    source_ini_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ini_path, source_ini_path)
-    return source_ini_path
-
-
 def _save_resolved_project_ini_copy(ini_path: Path, resolved_ini: str) -> Path:
     """Keep the effective resolved project INI under ROOT/.odt-env."""
     root = ini_path.parent
@@ -861,38 +875,6 @@ def _save_resolved_project_ini_copy(ini_path: Path, resolved_ini: str) -> Path:
     )
 
     return resolved_ini_path
-
-
-def _save_effective_ini_copy(
-    ini_path: Path,
-    vars_overrides: Optional[dict[str, str]],
-    ini_overrides: Optional[dict[str, dict[str, str]]] = None,
-) -> None:
-    """
-    Rewrite a workspace-root INI with the values actually used after CLI
-    overrides.
-
-    The original template/source file is kept under ROOT/.odt-env/last-source-project.ini,
-    and the resolved/effective copy is kept under ROOT/.odt-env/last-resolved-project.ini.
-    """
-    cp = _read_ini(
-        ini_path,
-        vars_overrides=vars_overrides,
-        ini_overrides=ini_overrides,
-        log_overrides=False,
-    )
-    _save_remote_ini_source_copy(ini_path)
-    resolved_ini = _without_workspace_section(_ini_for_effective_file(cp))
-
-    _write_text_file(
-        ini_path,
-        resolved_ini,
-        private=True,
-        atomic=True,
-    )
-
-    _save_resolved_project_ini_copy(ini_path, resolved_ini)
-    _logger.info("Saved effective configuration: %s", ini_path)
 
 
 def _update_ini_values_preserving_layout(
@@ -994,31 +976,62 @@ def _without_workspace_section(content: str) -> str:
     return "".join(kept)
 
 
+def _materialize_ini_path_variables(cp: configparser.ConfigParser, content: str,
+                                    path_variables: dict[str, str]) -> str:
+    """Freeze built-in paths, leaving ordinary INI references and comments intact."""
+    def substitute(match: re.Match) -> str:
+        slashes, name = match.groups()
+        name = name.lower()
+        if len(slashes) % 2 or name not in _INI_PATH_VARIABLES:
+            return match.group(0)  # Keep literal and ordinary references intact.
+        if name not in path_variables:
+            raise ValueError(f"Built-in variable ${{{name}}} is unavailable in this context.")
+        return "\\" * (len(slashes) // 2) + _escape_ini_references(path_variables[name])
+
+    values: dict[str, dict[str, str]] = {}
+    for section in [cp.default_section, *cp.sections()]:
+        keys = cp.defaults() if section == cp.default_section else _explicit_ini_keys(cp, section)
+        for option in keys:
+            raw = cp.get(section, option, raw=True)
+            updated = _INI_REFERENCE.sub(substitute, raw)
+            if updated != raw:
+                values.setdefault(section, {})[option] = updated
+    return _update_ini_values_preserving_layout(content, None, values)
+
+
 def _save_workspace_ini(
         source_ini: Path,
         workspace_ini: Path,
         vars_overrides: Optional[dict[str, str]],
         ini_overrides: Optional[dict[str, dict[str, str]]],
-        *, strip_workspace: bool = False,
+        *, strip_workspace: Optional[bool] = None,
+        resolve_all: bool = False,
+        path_variables: Optional[dict[str, str]] = None,
 ) -> None:
-    """Materialize ROOT/odoo-project.ini, preserving the local source layout."""
-    # Reject invalid effective values before touching the workspace file.
-    load_project_config(
-        source_ini, vars_overrides=vars_overrides,
-        ini_overrides=ini_overrides, log_resolved=False, log_overrides=False,
-    )
-    cp = _read_ini(source_ini, vars_overrides, ini_overrides, log_overrides=False)
+    """Materialize ROOT/odoo-project.ini without modifying a separate source."""
+    if path_variables is None:
+        path_variables = _ini_path_variables(source_ini.parent, workspace_ini.parent)
+    cp = _read_ini(source_ini, vars_overrides, ini_overrides, path_variables=path_variables)
+    _parse_project_config(cp)
     original = source_ini.read_bytes().decode("utf-8")
     updated = _update_ini_values_preserving_layout(original, vars_overrides, ini_overrides)
-    if (strip_workspace or not _same_path(source_ini, workspace_ini)) and cp.has_section("workspace"):
+    if strip_workspace is None:
+        strip_workspace = not _same_path(source_ini, workspace_ini)
+    if strip_workspace and cp.has_section("workspace"):
         # Resolve references to routing metadata before removing it, if needed.
         stripped = _without_workspace_section(updated)
         if "${workspace:" in stripped:
             stripped = _without_workspace_section(_ini_for_effective_file(cp))
+            cp = configparser.ConfigParser(interpolation=_IniInterpolation(path_variables))
+            cp.read_string(stripped)
+        else:
+            cp.remove_section("workspace")
         updated = stripped
-        cp = configparser.ConfigParser(interpolation=_IniInterpolation())
-        cp.read_string(updated)
-    resolved_ini = _ini_for_effective_file(cp)
+    resolved_ini = _ini_for_effective_file(cp)  # Validate all explicit values before writing.
+    if resolve_all:
+        updated = resolved_ini
+    else:
+        updated = _materialize_ini_path_variables(cp, updated, path_variables)
     workspace_ini.parent.mkdir(parents=True, exist_ok=True)
     source_copy = workspace_ini.parent / ".odt-env" / "last-source-project.ini"
     source_copy.parent.mkdir(parents=True, exist_ok=True)
@@ -1046,6 +1059,7 @@ def _refresh_last_ini_snapshots(
         vars_overrides=vars_overrides,
         ini_overrides=ini_overrides,
         log_overrides=False,
+        path_variables=_ini_path_variables(ini_path.parent, layout.root),
     )
     resolved_ini = _ini_for_effective_file(cp)
     source_snapshot = layout.state_dir / "last-source-project.ini"
@@ -1110,6 +1124,7 @@ def _persist_native_db_name(
             vars_overrides=vars_overrides,
             ini_overrides=ini_overrides,
             log_overrides=False,
+            path_variables=_ini_path_variables(ini_path.parent, root),
         )
         if not cp.has_section("config"):
             cp.add_section("config")
@@ -1257,8 +1272,11 @@ def _read_ini(
         vars_overrides: Optional[dict[str, str]] = None,
         ini_overrides: Optional[dict[str, dict[str, str]]] = None,
         log_overrides: bool = True,
+        path_variables: Optional[dict[str, str]] = None,
 ) -> configparser.ConfigParser:
-    cp = configparser.ConfigParser(interpolation=_IniInterpolation())
+    if path_variables is None:
+        path_variables = _ini_path_variables(entry_ini.parent, entry_ini.parent)
+    cp = configparser.ConfigParser(interpolation=_IniInterpolation(path_variables))
     read_ok = cp.read(entry_ini, encoding="utf-8")
     if not read_ok:
         raise Exception(f"Failed to read INI config: {entry_ini}")
@@ -1789,6 +1807,7 @@ def load_project_config(
         ini_overrides: Optional[dict[str, dict[str, str]]] = None,
         log_resolved: bool = True,
         log_overrides: bool = True,
+        path_variables: Optional[dict[str, str]] = None,
 ) -> ProjectConfig:
     if not ini_path.exists():
         raise Exception(f"INI config not found: {ini_path}")
@@ -1798,6 +1817,7 @@ def load_project_config(
         vars_overrides=vars_overrides,
         ini_overrides=ini_overrides,
         log_overrides=log_overrides,
+        path_variables=path_variables,
     )
 
     if log_resolved:
@@ -4278,6 +4298,7 @@ def _prepare_setup_layout(
             cp = _read_ini(
                 ini_path, vars_overrides=vars_overrides,
                 ini_overrides=ini_overrides, log_overrides=False,
+                path_variables=_ini_path_variables(ini_path.parent, layout.root),
             )
             _write_text_file(
                 layout.project_ini,
@@ -4588,6 +4609,7 @@ def _generate_docker_artifacts(
             vars_overrides=vars_overrides,
             ini_overrides=ini_overrides,
             log_overrides=False,
+            path_variables=_ini_path_variables(ini_path.parent, layout.root),
         ))
         local_docker_artifacts = create_local_docker_artifacts(
             layout=layout,
@@ -4646,6 +4668,7 @@ def _log_setup_summary(
         ini_path: Path,
         source_ini_layers: Optional[list[str]],
         project_ini_status: Optional[str],
+        path_variables: dict[str, str],
 ) -> None:
     synced: list[str] = []
     if options.sync_odoo:
@@ -4674,6 +4697,9 @@ def _log_setup_summary(
 
     _logger.info(f"  Synced:             {synced_label}")
     _logger.info(f"  ROOT:               {layout.root}")
+    _logger.info("  Built-in INI variables:")
+    for name in _INI_PATH_VARIABLES:
+        _logger.info("  - ${%s}: %s", name, path_variables.get(name, "<unavailable>"))
     _logger.info(f"  Odoo:               {layout.odoo_dir}")
     _logger.info(f"  Addons:             {layout.addons_root}")
     if options.target == "venv":
@@ -4759,6 +4785,7 @@ def _sync_project_impl(
         source_ini_layers: Optional[list[str]] = None,
         project_ini_status: Optional[str] = None,
         preserved_db_name: Optional[str] = None,
+        path_variables: Optional[dict[str, str]] = None,
 ) -> None:
     if options.target not in ("docker", "venv"):
         raise ValueError(f"Unsupported target: {options.target!r}")
@@ -4776,6 +4803,7 @@ def _sync_project_impl(
         ini_path,
         vars_overrides=vars_overrides,
         ini_overrides=ini_overrides,
+        path_variables=_ini_path_variables(ini_path.parent, root),
     )
 
     layout = _prepare_setup_layout(layout, cfg, ini_path, options, vars_overrides,
@@ -4814,7 +4842,8 @@ def _sync_project_impl(
 
     _log_setup_summary(layout, cfg, options, venv_py, bundle_created,
                        local_docker_artifacts, deploy_docker_artifacts, ini_path,
-                       source_ini_layers, project_ini_status)
+                       source_ini_layers, project_ini_status,
+                       path_variables if path_variables is not None else _ini_path_variables(ini_path.parent, root))
 
 
 def _update_provisioning_details(
@@ -4850,7 +4879,13 @@ def sync_project(
         project_ini_status: Optional[str] = None,
         preserved_db_name: Optional[str] = None,
         source_snapshot_ready: bool = False,
+        path_variables: Optional[dict[str, str]] = None,
 ) -> None:
+    # CLI sources are already materialized, including overrides. Applying them
+    # again could rebind ${project} or ${cwd} against the effective INI.
+    original_vars_overrides, original_ini_overrides = vars_overrides, ini_overrides
+    if source_snapshot_ready:
+        vars_overrides = ini_overrides = None
     options = SetupOptions(
         sync_odoo=sync_odoo,
         sync_addons=sync_addons,
@@ -4881,6 +4916,7 @@ def sync_project(
             source_ini_layers=source_ini_layers,
             project_ini_status=project_ini_status,
             preserved_db_name=preserved_db_name,
+            path_variables=path_variables,
         )
         if target == "venv":
             workspace_ini = root / _DEFAULT_PROJECT_INI_NAME
@@ -4928,8 +4964,8 @@ def sync_project(
             "create_bundle": str(bundle_output) if bundle_output is not None else None,
             "allow_dirty_bundle": allow_dirty_bundle,
         },
-        "vars_overrides": _redact_mapping(vars_overrides or {}),
-        "ini_overrides": _redact_mapping(ini_overrides or {}),
+        "vars_overrides": _redact_mapping(original_vars_overrides or {}),
+        "ini_overrides": _redact_mapping(original_ini_overrides or {}),
         "config": None,
         "artifacts": {
             "manifest": str(run_path),
@@ -4971,6 +5007,7 @@ def sync_project(
             source_ini_layers=effective_source_ini_layers,
             project_ini_status=project_ini_status,
             preserved_db_name=preserved_db_name,
+            path_variables=path_variables,
         )
     except Exception as e:
         record["status"] = "failed"
@@ -5177,7 +5214,7 @@ def _copy_git_ini_to_root(
             copied_ini_path = copied_ini_path.absolute()
 
         _logger.info(
-            "Copied Git INI into workspace root: %s (source=%s//%s, ref=%s)",
+            "Copied Git INI to %s (source=%s//%s, ref=%s)",
             copied_ini_path,
             source.repo,
             source.path.as_posix(),
@@ -5308,7 +5345,7 @@ def _copy_url_ini_to_root(
         copied_ini_path = copied_ini_path.absolute()
 
     _logger.info(
-        "Downloaded URL INI into workspace root: %s (source=%s)",
+        "Downloaded URL INI to %s (source=%s)",
         copied_ini_path,
         source.original_url,
     )
@@ -5423,7 +5460,9 @@ def _declared_workspace_root(
 ) -> Optional[Path]:
     """Read routing from the primary local INI only, relative to its directory."""
     try:
-        cp = _read_ini(ini, log_overrides=False)
+        # ROOT is not known yet: ${workspace} here would be circular.
+        cp = _read_ini(ini, log_overrides=False,
+                       path_variables=_ini_path_variables(ini.parent, None))
         value = cp.get("workspace", "root", raw=override is not None, fallback="").strip()
         if not value:
             return None
@@ -5508,7 +5547,7 @@ def _read_merged_ini_layers(layer_paths: list[Path]) -> configparser.ConfigParse
     return cp
 
 
-def _merge_ini_layers_to_workspace_ini(layer_paths: list[Path], output_path: Path, *, preserve_workspace: bool = False) -> Path:
+def _merge_ini_layers_to_workspace_ini(layer_paths: list[Path], output_path: Path) -> Path:
     """Merge INI layers and write the merged project file into the workspace root."""
     cp = _read_merged_ini_layers(layer_paths)
     cp.remove_section("workspace")
@@ -5521,10 +5560,6 @@ def _merge_ini_layers_to_workspace_ini(layer_paths: list[Path], output_path: Pat
         for option in _explicit_ini_keys(primary, "workspace"):
             cp.set("workspace", option, primary.get("workspace", option, raw=True))
     merged_ini = _ini_for_merged_source_file(cp)
-    if not preserve_workspace:
-        merged_ini = _without_workspace_section(merged_ini)
-        if "${workspace:" in merged_ini:
-            merged_ini = _without_workspace_section(_ini_for_effective_file(cp))
     _write_text_file(
         output_path,
         merged_ini,
@@ -5565,6 +5600,7 @@ def _prepare_included_project_ini(
         root: Path,
         vars_overrides: Optional[dict[str, str]],
         ini_overrides: Optional[dict[str, dict[str, str]]],
+        path_variables: dict[str, str],
 ) -> Path:
     """Materialize and merge positional INI + -i/--include layers into ROOT/odoo-project.ini."""
     with tempfile.TemporaryDirectory(prefix="odt-env-ini-layers-") as tmp_dir:
@@ -5589,23 +5625,15 @@ def _prepare_included_project_ini(
             and _read_ini(layer_paths[0], log_overrides=False).has_section("workspace")
         )
         merged_path = tmp_root / _DEFAULT_PROJECT_INI_NAME
-        _merge_ini_layers_to_workspace_ini(layer_paths, merged_path, preserve_workspace=preserve_workspace)
-        cp = _read_ini(merged_path, vars_overrides, ini_overrides, log_overrides=False)
-        _parse_project_config(cp)
-        _ini_for_effective_file(cp)  # Validate interpolation before replacing the effective INI.
+        _merge_ini_layers_to_workspace_ini(layer_paths, merged_path)
+        _save_workspace_ini(
+            merged_path, output_path, vars_overrides, ini_overrides,
+            strip_workspace=not preserve_workspace,
+            resolve_all=not (vars_overrides or ini_overrides or preserve_workspace),
+            path_variables=path_variables,
+        )
         _save_ini_layer_source_copies(root, layer_paths)
-        _write_text_file(output_path, merged_path.read_text(encoding="utf-8"), private=True, atomic=True)
         _logger.info("Merged %s INI layer(s) into workspace project file: %s", len(layer_paths), output_path)
-        if vars_overrides or ini_overrides or preserve_workspace:
-            _save_workspace_ini(
-                output_path, output_path, vars_overrides, ini_overrides,
-            )
-        else:
-            _save_effective_ini_copy(
-                output_path,
-                vars_overrides=vars_overrides,
-                ini_overrides=ini_overrides,
-            )
         return output_path
 
 
@@ -6062,10 +6090,12 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
     root, ini_path = _existing_workspace(parser, opts)
 
     try:
-        cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False)
+        cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False,
+                                  path_variables=_ini_path_variables(ini_path.parent, root))
         db_name = _docker_default_db_name(cfg) if target == "docker" else _native_default_db_name(cfg)
         version = _parse_odoo_version(cfg.odoo.version)
-        cp = _read_ini(ini_path, log_overrides=False)
+        cp = _read_ini(ini_path, log_overrides=False,
+                       path_variables=_ini_path_variables(ini_path.parent, root))
         layout = Layout.from_root(root)
         default_directory = root / "neutralize"
         if cp.has_option("neutralize", "paths"):
@@ -6556,7 +6586,8 @@ def _run_backup_restore_cli(target: str, action: str, args: list[str], prog: str
     root, ini_path = _existing_workspace(parser, opts)
 
     try:
-        cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False)
+        cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False,
+                                  path_variables=_ini_path_variables(ini_path.parent, root))
         db_name = _docker_default_db_name(cfg) if target == "docker" else _native_default_db_name(cfg)
         env = {**os.environ, **_native_pg_env(cfg)} if target == "venv" else None
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -6683,7 +6714,8 @@ def _run_odoo_cli(target: str, action: str, args: list[str], prog: str) -> int:
     root, ini = _existing_workspace(parser, opts)
 
     try:
-        cfg = load_project_config(ini, log_resolved=False, log_overrides=False)
+        cfg = load_project_config(ini, log_resolved=False, log_overrides=False,
+                                  path_variables=_ini_path_variables(ini.parent, root))
         if target == "docker":
             command = _build_docker_odoo_command(action, cfg, opts, passthrough)
         else:
@@ -6987,7 +7019,8 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
         if running and state.get("config_sha256") == _sha256_file(conf):
             print(f"Odoo: already running (PID {state['pid']})")
             return 0
-        cfg = load_project_config(ini, log_resolved=False, log_overrides=False)
+        cfg = load_project_config(ini, log_resolved=False, log_overrides=False,
+                                  path_variables=_ini_path_variables(ini.parent, root))
         if running:
             _native_stop_process(state)
             state_path.unlink(missing_ok=True)
@@ -7581,11 +7614,12 @@ Register each external source in `odoo-project.ini`, for example:
 
 ```ini
 [addons.oca-web]
-path = ../third-party/oca-web
+path = ${{project}}/third-party/oca-web
 ```
 
-Paths are relative to `workspace/` and must point directly to the directory
-containing the Odoo addons. For each configured source, an optional
+`${{project}}` is the directory containing the source INI, so local addon
+paths work even when the workspace is elsewhere. Paths must point directly
+to the directory containing the Odoo addons. For each configured source, an optional
 `requirements.txt` belongs directly in that directory:
 
 ```text
@@ -7636,7 +7670,13 @@ def _create_project_template(
         ini_overrides: dict[str, dict[str, str]],
 ) -> None:
     """Create only project source/configuration files; never provision or overwrite."""
-    ini = f"""[workspace]
+    ini = f"""# Built-in INI variables (absolute paths):
+# ${{workspace}} - selected workspace root
+# ${{project}}   - directory of the primary local INI
+# ${{cwd}}       - current working directory when the command is invoked
+# Ordinary INI references use ${{section:option}}.
+
+[workspace]
 root = workspace
 
 [odoo]
@@ -7646,19 +7686,20 @@ version = {_DEFAULT_ODOO_VERSION}
 # commit = <commit-sha>
 
 [addons.custom]
-path = ../addons
+path = ${{project}}/addons
 
 # Enable one section for each vendored addon source you add.
 # [addons.oca-web]
-# path = ../third-party/oca-web
+# path = ${{project}}/third-party/oca-web
 
 [neutralize]
-paths = ../neutralize
+paths = ${{project}}/neutralize
 """
     if target == "venv":
         ini += """
 [config]
 # Local development database settings. Adjust to your PostgreSQL server.
+# data_dir = ${workspace}/odoo-data
 db_host = 127.0.0.1
 db_port = 5432
 db_name = odoo_dev
@@ -7669,9 +7710,14 @@ db_password = odoo
     # Validate the generated source before creating any project files.
     _validate_ini_overrides(ini_overrides)
     ini = _update_ini_values_preserving_layout(ini, vars_overrides, ini_overrides)
-    cp = configparser.ConfigParser(interpolation=_IniInterpolation())
+    path_variables = _ini_path_variables(root, None)
+    interpolation = _IniInterpolation(path_variables)
+    cp = configparser.ConfigParser(interpolation=interpolation)
     cp.read_string(ini)
+    workspace = (root / Path(cp.get("workspace", "root")).expanduser()).resolve()
+    path_variables["workspace"] = str(workspace)
     version = _parse_project_config(cp).odoo.version
+    _ini_for_effective_file(cp)  # Validate all references, including unused variables.
 
     files = {
         ".gitignore": """# Generated workspace files and local configuration.
@@ -7746,7 +7792,7 @@ def _prepare_setup_source(
         target: str,
         vars_overrides: dict[str, str],
         ini_overrides: dict[str, dict[str, str]],
-) -> tuple[Path, Optional[Path], list[str], Optional[str], Optional[str], bool]:
+) -> tuple[Path, Optional[Path], list[str], Optional[str], Optional[str], bool, dict[str, str]]:
     root_override: Optional[Path] = None
     include_inis = [item for item in (getattr(args, 'include_inis', []) or []) if (item or "").strip()]
     raw_ini = (args.ini or "").strip()
@@ -7774,6 +7820,9 @@ def _prepare_setup_source(
                 "[workspace] root" if declared else "current working directory" if implicit_ini else "INI directory",
             )
     raw_sources = [raw_ini] + include_inis
+    if root_override is None:
+        root_override = _workspace_root_for_explicit_sources(parser, raw_sources, args.root)
+    path_variables = _ini_path_variables(local_primary.parent if local_primary is not None else None, root_override)
     source_log = ("Using existing workspace configuration: %s" if implicit_ini and
                   local_primary is not None and _same_path(local_primary, root_override / _DEFAULT_PROJECT_INI_NAME)
                   else "Loading project configuration: %s")
@@ -7783,10 +7832,6 @@ def _prepare_setup_source(
     source_snapshot_ready = False
 
     if include_inis:
-        root_override = root_override or _workspace_root_for_explicit_sources(parser, raw_sources, args.root)
-        if root_override is None:
-            parser.error("Internal error: failed to determine workspace ROOT for included INI layers.")
-
         default_ini_path = root_override / _DEFAULT_PROJECT_INI_NAME
         if target == "venv":
             preserved_db_name = _existing_workspace_db_name(root_override)
@@ -7826,6 +7871,7 @@ def _prepare_setup_source(
                 root_override,
                 vars_overrides=vars_overrides,
                 ini_overrides=ini_overrides,
+                path_variables=path_variables,
             )
             source_snapshot_ready = True
         except Exception as e:
@@ -7840,8 +7886,6 @@ def _prepare_setup_source(
 
         if git_ini_source is not None or url_ini_source is not None:
             source_kind = "Git" if git_ini_source is not None else "URL"
-            root_override = _workspace_root_for_explicit_sources(parser, raw_sources, args.root)
-
             default_ini_path = root_override / _DEFAULT_PROJECT_INI_NAME
             if target == "venv":
                 preserved_db_name = _existing_workspace_db_name(root_override)
@@ -7857,19 +7901,15 @@ def _prepare_setup_source(
                 project_ini_status = f"created ROOT/{_DEFAULT_PROJECT_INI_NAME} from {source_kind} INI source"
 
             try:
-                if git_ini_source is not None:
-                    ini_path = _copy_git_ini_to_root(git_ini_source, root_override)
-                else:
-                    ini_path = _copy_url_ini_to_root(url_ini_source, root_override)
-
-                if vars_overrides or ini_overrides:
+                # Validate and resolve remote INIs before replacing an existing workspace file.
+                with tempfile.TemporaryDirectory(prefix="odt-env-ini-") as tmp_dir:
+                    remote_ini = _materialize_cli_ini_source(parser, raw_ini, Path(tmp_dir))
                     _save_workspace_ini(
-                        ini_path, ini_path, vars_overrides, ini_overrides, strip_workspace=True,
+                        remote_ini, default_ini_path, vars_overrides, ini_overrides,
+                        strip_workspace=True, resolve_all=not (vars_overrides or ini_overrides),
+                        path_variables=path_variables,
                     )
-                else:
-                    _save_effective_ini_copy(
-                        ini_path, vars_overrides=vars_overrides, ini_overrides=ini_overrides,
-                    )
+                ini_path = default_ini_path
                 source_snapshot_ready = True
             except Exception as e:
                 _logger.error('%s', e)
@@ -7893,34 +7933,40 @@ def _prepare_setup_source(
             else:
                 project_ini_status = f"created ROOT/{_DEFAULT_PROJECT_INI_NAME} from explicit local INI source"
 
-            if not same_source or vars_overrides or ini_overrides:
-                try:
+            try:
+                # Ignore references in comments and escaped literals in an already effective INI.
+                has_path_references = any(
+                    len(match.group(1)) % 2 == 0 and match.group(2).lower() in _INI_PATH_VARIABLES
+                    for line in ini_path.read_text(encoding="utf-8").splitlines()
+                    if not line.lstrip().startswith(("#", ";"))
+                    for match in _INI_REFERENCE.finditer(line)
+                )
+                if not same_source or vars_overrides or ini_overrides or has_path_references:
                     _save_workspace_ini(
                         ini_path, default_ini_path, vars_overrides, ini_overrides,
+                        path_variables=path_variables,
                     )
                     ini_path = default_ini_path
                     source_snapshot_ready = True
-                except Exception as e:
-                    _logger.error('%s', e)
-                    raise SystemExit(1)
+            except Exception as e:
+                _logger.error('%s', e)
+                raise SystemExit(1)
 
-    return ini_path, root_override, source_ini_layers, project_ini_status, preserved_db_name, source_snapshot_ready
+    return (ini_path, root_override, source_ini_layers, project_ini_status,
+            preserved_db_name, source_snapshot_ready, path_variables)
 
 
 def _select_sync_targets(
         args: argparse.Namespace,
         target: str,
         ini_path: Path,
-        vars_overrides: dict[str, str],
-        ini_overrides: dict[str, dict[str, str]],
 ) -> tuple[bool, bool]:
     if args.sync:
         # Select only the Git sources required by the effective workspace.
         # Use the merged/resolved INI so --include, --set and -e affect selection.
         try:
             sync_cfg = load_project_config(
-                ini_path, vars_overrides=vars_overrides, ini_overrides=ini_overrides,
-                log_resolved=False, log_overrides=False,
+                ini_path, log_resolved=False, log_overrides=False,
             )
         except Exception as e:
             _logger.error('%s', e)
@@ -8077,11 +8123,11 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         return
 
     (ini_path, root_override, source_ini_layers, project_ini_status,
-     preserved_db_name, source_snapshot_ready) = _prepare_setup_source(
+     preserved_db_name, source_snapshot_ready, path_variables) = _prepare_setup_source(
         parser, args, target, vars_overrides, ini_overrides,
     )
 
-    sync_odoo, sync_addons = _select_sync_targets(args, target, ini_path, vars_overrides, ini_overrides)
+    sync_odoo, sync_addons = _select_sync_targets(args, target, ini_path)
 
     workspace_root = (root_override or ini_path.parent).resolve()
     bundle_output = (
@@ -8113,6 +8159,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             project_ini_status=project_ini_status,
             preserved_db_name=preserved_db_name,
             source_snapshot_ready=source_snapshot_ready,
+            path_variables=path_variables,
         )
     except Exception as e:
         _logger.error(f'{e}')

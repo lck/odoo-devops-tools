@@ -7,11 +7,14 @@
 A minimal project definition using a local addon directory can look like this:
 
 ```ini
+[workspace]
+root = workspace
+
 [odoo]
 version = 19.0
 
 [addons.custom]
-path = ../addons
+path = ${project}/addons
 ```
 
 With the recommended project layout, `odoo-compose` can provision a workspace (`ROOT`) containing artifacts such as:
@@ -135,8 +138,8 @@ my-project/
 The `init` command scaffolds the project for both Docker and Venv workflows;
 `setup` creates the workspace. This layout is recommended, not required.
 The workflow examples below run from `my-project/`. The source INI declares
-`[workspace] root = workspace`, so no workspace argument is needed. Relative
-addon and neutralization paths are resolved against the workspace root.
+`[workspace] root = workspace`, so no workspace argument is needed. Use
+`${project}` for project-owned files, independently of the workspace location.
 
 #### Configuration layers
 
@@ -157,13 +160,13 @@ configures the custom addon directory.
 
 ```ini
 [addons.custom]
-path = ../addons
+path = ${project}/addons
 
 [addons.oca-web]
-path = ../third-party/oca-web
+path = ${project}/third-party/oca-web
 
 [addons.oca-helpdesk]
-path = ../third-party/oca-helpdesk
+path = ${project}/third-party/oca-helpdesk
 ```
 
 The local sources are used directly; their versioning and updates are managed
@@ -628,10 +631,10 @@ The import operation:
 Alternatively, copy the whole project (including the ignored workspace and local addon directories) and recreate the virtual environment from the copied project root:
 
 ```bash
-odoo-compose venv setup workspace --create-venv-from-wheelhouse
+odoo-compose venv setup --create-venv-from-wheelhouse
 ```
 
-This recreates `workspace/venv`, skips dependency compilation and wheelhouse building, and installs strictly from the existing `workspace/wheelhouse/` and `all-requirements.lock.txt`.
+Reapply the shared INI (and any desired local overrides) so absolute paths are recalculated for the new location. This recreates `workspace/venv`, skips dependency compilation and wheelhouse building, and installs strictly from the existing `workspace/wheelhouse/` and `all-requirements.lock.txt`.
 
 ---
 
@@ -1504,7 +1507,7 @@ odoo-compose venv neutralize --dry-run ./preview-sql
 
 #### Workspace neutralization scripts
 
-After standard neutralization, the command executes optional custom SQL scripts. With the recommended layout, `init` configures `paths = ../neutralize`, keeping the scripts in the project repository:
+After standard neutralization, the command executes optional custom SQL scripts. With the recommended layout, `init` configures `paths = ${project}/neutralize`, keeping the scripts in the project repository:
 
 ```text
 neutralize/
@@ -1518,8 +1521,8 @@ To use different or multiple directories, configure `[neutralize]` in the shared
 ```ini
 [neutralize]
 paths =
-    ../neutralize/common
-    ../neutralize/testing
+    ${project}/neutralize/common
+    ${project}/neutralize/testing
 ```
 
 If `paths` is omitted, the fallback is `ROOT/neutralize/`. Directories are processed in the listed order, with SQL files sorted by filename within each directory (no recursion). All explicitly configured directories must exist before neutralization starts. If the default directory is missing, or `paths` is explicitly empty, only standard/legacy neutralization runs. Execution stops at the first SQL error.
@@ -1612,12 +1615,44 @@ The following sections are supported:
 
 - The project file can have any filename when passed explicitly as an existing file. Both workflows materialize explicit local and remote INI sources and merged include layers as `ROOT/odoo-project.ini`. Without an explicit source, `setup` requires an existing default INI in the current or selected directory (except bundle import and last-run inspection). No default INI is generated; use `init` to generate a shared INI. See [Configuration layers](#configuration-layers).
 - INI interpolation is supported, so values such as `${odoo:version}` can be reused across sections.
-- Use `\${section:key}` for a literal `${section:key}`.
+- Use `\${section:key}` or `\${project}` for literal references.
 - Multiple INI layers can be composed with `-i/--include`. Later layers override earlier layers; multi-line values are replaced as whole option values, not appended.
 - The optional `[vars]` section is useful for reusable values referenced as `${vars:name}`.
 - Values from `[vars]` can be overridden or injected from the CLI with `-e name=value` / `--extra-var name=value`.
 - Supported project options can be set or overridden directly with `-S section:key=value` / `--set section:key=value`, even when the section or option is omitted from the INI file. Structured sections accept only their documented keys.
 - Multi-line values are used for lists such as `requirements`, `constraints`, `build_constraints`, `requirements_ignore`, and `paths`.
+
+### Built-in path variables
+
+The following reserved variables expand to absolute host paths:
+
+| Variable | Meaning |
+| --- | --- |
+| `${workspace}` | Selected workspace ROOT, including any CLI override |
+| `${project}` | Directory containing the primary local INI (unavailable for a remote primary INI) |
+| `${cwd}` | Current working directory at invocation |
+
+Use them in INI values, include layers, `--set` and `--extra-var` (quote
+references to prevent shell expansion). Setup fixes these paths in the effective
+INI and lists the variable values in its summary. Normal INI interpolation
+remains supported; if source and effective INI are the same file, built-in
+references in that file are materialized in place.
+Reapply the source configuration to recalculate the paths after moving a
+project or workspace. Absolute external paths are not automatically relocated
+in portable bundles. Use `${project}` or `${cwd}` in `[workspace] root`, but
+not `${workspace}` because ROOT has not been determined yet.
+
+```ini
+[addons.custom]
+path = ${project}/addons
+
+[neutralize]
+paths = ${project}/neutralize
+
+# Native (Venv) data directory:
+[config]
+data_dir = ${workspace}/odoo-data
+```
 
 ### `[workspace]`
 
@@ -1812,8 +1847,8 @@ Example:
 ```ini
 [neutralize]
 paths =
-    ../neutralize/common
-    ../neutralize/testing
+    ${project}/neutralize/common
+    ${project}/neutralize/testing
 ```
 
 See the [neutralize command](#neutralize) for execution and preview behavior.

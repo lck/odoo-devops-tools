@@ -7,6 +7,7 @@
 - Support multiple ordered neutralization script directories.
 - Support declarative workspace roots via `[workspace] root` and the `-r` alias for `--root`.
 - Support `--set` and `--extra-var` in `init`.
+- Support built-in INI path variables `${workspace}`, `${project}` and `${cwd}`.
 
 ### Changed
 
