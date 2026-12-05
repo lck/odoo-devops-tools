@@ -10,9 +10,9 @@ permissions:
 
 jobs:
   tests:
-    name: Tests (${{ matrix.os }})
+    name: Non-integration tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +26,31 @@ jobs:
       - name: Install shell completion tools
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq fish zsh
+      - name: Build Windows Docker CLI mock
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet publish tests/mock-docker/docker.csproj -c Release -r win-x64 --self-contained false -o "$env:RUNNER_TEMP/odt-mock-docker"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP/odt-mock-docker" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Run non-integration tests
+        run: uv run pytest -m "not integration"
+
+  integration:
+    needs: tests
+    name: Integration tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v8.1.0
       - name: Verify Docker Engine
         if: runner.os == 'Linux'
         run: docker info && docker compose version
@@ -38,19 +63,12 @@ jobs:
           database: postgres
           port: 5432
           postgres-version: '16'
-      - name: Build Windows Docker CLI mock
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          dotnet publish tests/mock-docker/docker.csproj -c Release -r win-x64 --self-contained false -o "$env:RUNNER_TEMP/odt-mock-docker"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "$env:RUNNER_TEMP/odt-mock-docker" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Verify Windows native test prerequisites
         if: runner.os == 'Windows'
         env:
           ODT_TEST_ISOLATED_POSTGRES: '1'
         run: uv run python -c "from tests.conftest import windows_native_available; assert windows_native_available(), 'Windows native test prerequisites unavailable'"
-      - name: Run every available test
+      - name: Run integration tests
         env:
           ODT_TEST_ISOLATED_POSTGRES: '1'
-        run: uv run pytest
+        run: uv run pytest -m integration
