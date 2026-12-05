@@ -469,3 +469,56 @@ def test_postgres_binary_directory_uses_cwd(tmp_path, monkeypatch):
     assert odt._workspace_postgres_command("psql") == str(tmp_path.resolve() / "tools/pgsql" / name)
     monkeypatch.delenv("POSTGRES_BIN")
     assert odt._workspace_postgres_command("psql") == name
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_set_system_parameters_sql_and_workspace(tmp_path, monkeypatch, caplog, workflow):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root, "[config]\ndb_name = demo\ndb_host = localhost\ndb_port = 5433\n"
+                  "db_user = testuser\ndb_password = private-db-password\n"
+                  "[vars]\nurl = https://example.test\n"
+                  "[system_parameters]\nweb.base.url = ${vars:url}\n"
+                  "custom.setting = O'Reilly \\ path; DROP TABLE example; --\n"
+                  "custom.empty =\ncustom.flag = False\ncustom.multiline = first\n    second\n"
+                  "custom.unicode = žluťoučký kôň\n")
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level("INFO")
+    with patch.object(odt.subprocess, "run") as execute:
+        execute.return_value.returncode = 0
+        assert odt._run_set_system_parameters_cli(workflow, ["-r", "workspace"], "odoo-compose") == 0
+        execute.assert_called_once()
+        command = execute.call_args.args[0]
+        kwargs = execute.call_args.kwargs
+        sql = kwargs["input"].decode("utf-8")
+        assert command[-6:] == ["-X", "-w", "-v", "ON_ERROR_STOP=1", "-d", "demo"]
+        assert kwargs["cwd"] == root.resolve()
+        assert kwargs["stdout"] == kwargs["stderr"] == odt.subprocess.DEVNULL
+        assert sql.startswith("BEGIN;\nSET client_encoding = 'UTF8';\n") and sql.endswith("COMMIT;\n")
+        assert "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" in sql
+        for key, value in (("web.base.url", "https://example.test"),
+                           ("custom.setting", "O'Reilly \\ path; DROP TABLE example; --"),
+                           ("custom.empty", ""), ("custom.flag", "False"),
+                           ("custom.multiline", "first\nsecond"),
+                           ("custom.unicode", "žluťoučký kôň")):
+            assert f"({odt._neutralize_sql_literal(key)}, {odt._neutralize_sql_literal(value)})" in sql
+        assert "O''Reilly" in sql and "private-db-password" not in sql
+        assert "O'Reilly" not in " ".join(command) + caplog.text
+        if workflow == "docker":
+            assert command[-12:-6] == ["exec", "-T", "db", "psql", "-U", "odoo"]
+            assert kwargs["env"] is None
+        else:
+            assert kwargs["env"]["PGPASSWORD"] == "private-db-password"
+            assert kwargs["env"]["PGPORT"] == "5433"
+        execute.return_value.returncode = 3
+        assert odt._run_set_system_parameters_cli(workflow, ["workspace/odoo-project.ini"], "odoo-compose") == 1
+        assert "O'Reilly" not in caplog.text
+
+
+@pytest.mark.parametrize("extra", ["", "[system_parameters]\n", "[system_parameters]\na = ${vars:missing}\n", "[system_parameters]\na = bad\x00value\n"])
+def test_system_parameters_no_database_on_empty_or_invalid_ini(tmp_path, extra):
+    project(tmp_path, extra)
+    with patch.object(odt.subprocess, "run") as execute:
+        result = odt._run_set_system_parameters_cli("docker", [str(tmp_path)], "odoo-compose")
+        assert result == (1 if "a =" in extra else 0)
+        execute.assert_not_called()

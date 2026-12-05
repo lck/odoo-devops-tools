@@ -258,6 +258,14 @@ def docker(root: Path):
             raise AssertionError("Mailpit messages were lost after restart")
         execute("docker", "compose", "run", "--rm", "odoo", "--", "-c", "/etc/odoo/odoo.conf", "-d", "odoo", "-i", "web_notify,helpdesk_mgmt", "--without-demo=all", "--stop-after-init", cwd=ws)
         expect_modules(lambda sql: execute("docker", "compose", "exec", "-T", "db", "psql", "-U", "odoo", "-d", "odoo", "-tAc", sql, cwd=ws, capture=True).strip())
+        # Apply system parameters to an initialized database, before starting Odoo.
+        e2e_cli("docker", "setup", "--set", "system_parameters:odt.integration=first", cwd=ws)
+        e2e_cli("docker", "set-system-parameters", cwd=ws)
+        e2e_cli("docker", "setup", "--set", "system_parameters:odt.integration=O'Reilly", cwd=ws)
+        e2e_cli("docker", "set-system-parameters", cwd=ws)
+        e2e_cli("docker", "set-system-parameters", cwd=ws)
+        assert execute("docker", "compose", "exec", "-T", "db", "psql", "-U", "odoo", "-d", "odoo", "-tAc",
+                       "SELECT value FROM ir_config_parameter WHERE key='odt.integration'", cwd=ws, capture=True).strip() == "O'Reilly"
         execute("docker", "compose", "up", "-d", "--wait", "--wait-timeout", "240", "odoo", cwd=ws)
         execute("docker", "compose", "exec", "-T", "odoo", "click-odoo-update", "-c", "/etc/odoo/odoo.conf", "-d", "odoo", cwd=ws)
         # Real Docker backup and safe restoration, independent of the host PostgreSQL.

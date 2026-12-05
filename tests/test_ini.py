@@ -592,3 +592,27 @@ def test_git_url_credentials_are_redacted_from_logs_and_reports(tmp_path):
         assert "https://******@example.com/" in text
     effective = (project / "workspace/odoo-project.ini").read_text(encoding="utf-8")
     assert all(url in effective for url in urls)  # Actual configuration is not altered.
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_system_parameters_layers_and_overrides(tmp_path, workflow):
+    project = tmp_path / "project"
+    ok(cli(workflow, "init", project, "--set", "system_parameters:web.base.url=x"))
+    source = project / "odoo-project.ini"
+    source.write_text(source.read_text(encoding="utf-8") + "\n[vars]\nbase_url = https://example.test\n", encoding="utf-8")
+    layer = project / "odoo-project-local.ini"
+    layer.write_text("[system_parameters]\nweb.base.url = ${vars:base_url}\nreport.url = local-only-value\n", encoding="utf-8")
+    output = ok(cli(workflow, "setup", "-i", layer, "--set", "system_parameters:custom.setting=override-private-value", cwd=project))
+    workspace = project / "workspace"
+    cp = odt._read_ini(workspace / "odoo-project.ini")
+    assert cp.get("system_parameters", "web.base.url") == "https://example.test"
+    assert cp.get("system_parameters", "report.url") == "local-only-value"
+    assert cp.get("system_parameters", "custom.setting") == "override-private-value"
+    report = json.loads((workspace / ".odt-env/last-provisioning.json").read_text(encoding="utf-8"))
+    resolved = Path(report["artifacts"]["resolved_ini"]).read_text(encoding="utf-8")
+    for text in (output, json.dumps(report), resolved):
+        assert "local-only-value" not in text
+        assert "override-private-value" not in text
+    assert "custom.setting" in resolved and "******" in resolved
+    conf = workspace / ("docker/local/configs/odoo.conf" if workflow == "docker" else "odoo-configs/odoo-server.conf")
+    assert "custom.setting" not in conf.read_text(encoding="utf-8")

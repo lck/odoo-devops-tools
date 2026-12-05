@@ -92,6 +92,17 @@ def native(root: Path):
     expect_modules(lambda sql: pg("odoo", sql))
     e2e_cli("venv", "update", cwd=ws)
 
+    original_uuid = pg("odoo", "SELECT value FROM ir_config_parameter WHERE key='database.uuid'")
+    e2e_cli("venv", "setup", "--set", "system_parameters:odt.integration=first", cwd=ws)
+    assert pg("odoo", "SELECT count(*) FROM ir_config_parameter WHERE key='odt.integration'") == "0"
+    e2e_cli("venv", "set-system-parameters", cwd=ws)
+    assert pg("odoo", "SELECT value FROM ir_config_parameter WHERE key='odt.integration'") == "first"
+    e2e_cli("venv", "setup", "--set", "system_parameters:odt.integration=O'Reilly", cwd=ws)
+    e2e_cli("venv", "set-system-parameters", cwd=ws)
+    e2e_cli("venv", "set-system-parameters", cwd=ws)
+    assert pg("odoo", "SELECT value FROM ir_config_parameter WHERE key='odt.integration'") == "O'Reilly"
+    assert pg("odoo", "SELECT value FROM ir_config_parameter WHERE key='database.uuid'") == original_uuid
+
     # Archive backup/restore and protection against accidental overwrite.
     pg("odoo", "UPDATE ir_config_parameter SET value='source-identity' WHERE key='database.uuid'")
     pg("odoo", "UPDATE ir_config_parameter SET value='source-secret' WHERE key='database.secret'; "

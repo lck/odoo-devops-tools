@@ -180,6 +180,9 @@ slash = \\\${missing}
 
 [config]
 db_password = secret
+
+[system_parameters]
+custom.setting = arbitrary-secret
 """, encoding="utf-8")
     cfg = odt.load_project_config(ini, log_resolved=False)
     layout = odt.Layout.from_root(workspace)
@@ -196,6 +199,8 @@ db_password = secret
         assert restored.get("vars", key) == original.get("vars", key)
     assert restored.get("vars", "literal") == "${missing}"
     assert restored.get("config", "db_password") == ""
+    assert not restored.has_section("system_parameters")
+    assert "arbitrary-secret" not in imported.read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":

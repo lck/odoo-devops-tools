@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Apply Odoo system parameters from `[system_parameters]` using `set-system-parameters` in both workflows.
+
 ## 1.28.1 (2026-12-04)
 
 ### Fixed

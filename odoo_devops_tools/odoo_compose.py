@@ -221,6 +221,7 @@ _CLI_COMMANDS = (
     ("update", "Update installed Odoo modules"),
     ("test", "Run Odoo tests"),
     ("neutralize", "Neutralize the workspace database"),
+    ("set-system-parameters", "Apply Odoo system parameters to the database"),
     ("backup-db", "Back up the database"),
     ("restore-db", "Restore the database"),
     ("backup-filestore", "Back up the filestore"),
@@ -596,7 +597,7 @@ def _render_resolved_ini(
         for option in _explicit_ini_keys(cp, section):
             value = cp.get(section, option, raw=False)
             if redact:
-                value = _redact_value(option, value)
+                value = "******" if section == "system_parameters" else _redact_value(option, value)
             if escape_references:
                 # This INI may be reloaded: a resolved literal ${...} must not
                 # become a new reference. Backslashes before it must round-trip.
@@ -693,7 +694,7 @@ def _redact_cli_assignment(raw: str, sectioned: bool = False) -> str:
 
     target, value = raw.split("=", 1)
     key = target.split(":", 1)[1] if sectioned and ":" in target else target
-    if _is_sensitive_key(key):
+    if (sectioned and target.split(":", 1)[0].strip() == "system_parameters") or _is_sensitive_key(key):
         return f"{target}=******"
     return f"{target}={_redact_url_secret(value)}"
 
@@ -1222,6 +1223,10 @@ def _validate_ini_overrides(
                     )
             continue
 
+        if section == "system_parameters":
+            # Odoo addons may define arbitrary system parameter keys.
+            continue
+
         if section == "vars":
             # [vars] is intentionally schema-free. -e/--extra-var remains the
             # dedicated shorthand, but --set keeps working here as well.
@@ -1254,6 +1259,7 @@ def _validate_ini_overrides(
                         "docker",
                         "docker.share.<name>",
                         "neutralize",
+                        "system_parameters",
                         "config",
                     ]
                 )
@@ -1307,7 +1313,7 @@ def _read_ini(
         for section, options in ini_overrides.items():
             for key, value in options.items():
                 if log_overrides:
-                    log_value = _redact_value(key, value)
+                    log_value = "******" if section == "system_parameters" else _redact_value(key, value)
                     _logger.info("Applying CLI override to [%s].%s=%s", section, key, log_value)
                 cp.set(section, key, value)
 
@@ -3850,7 +3856,8 @@ def _portable_project_ini(
     portable = configparser.ConfigParser(interpolation=None)
 
     for section in source.sections():
-        if section in ("odoo", "workspace") or section.startswith("addons."):
+        # System parameters can contain arbitrary secrets and are environment-specific.
+        if section in ("odoo", "workspace", "system_parameters") or section.startswith("addons."):
             continue
         portable.add_section(section)
         for option in _explicit_ini_keys(source, section):
@@ -5012,7 +5019,10 @@ def sync_project(
             "allow_dirty_bundle": allow_dirty_bundle,
         },
         "vars_overrides": _redact_mapping(original_vars_overrides or {}),
-        "ini_overrides": _redact_mapping(original_ini_overrides or {}),
+        "ini_overrides": _redact_mapping({
+            section: ({key: "******" for key in values} if section == "system_parameters" else values)
+            for section, values in (original_ini_overrides or {}).items()
+        }),
         "config": None,
         "artifacts": {
             "manifest": str(run_path),
@@ -6330,6 +6340,53 @@ def _workspace_db_exists(target: str, root: Path, env: Optional[dict[str, str]],
     return db_name.encode("utf-8") in databases.splitlines()
 
 
+def _build_set_system_parameters_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} set-system-parameters",
+        description="Apply [system_parameters] from the project INI to an existing Odoo database.",
+    )
+    _add_workspace_arguments(parser)
+    return parser
+
+
+def _run_set_system_parameters_cli(target: str, args: list[str], prog: str) -> int:
+    parser = _build_set_system_parameters_parser(prog)
+    opts = parser.parse_args(args)
+    root, ini_path = _existing_workspace(parser, opts)
+    try:
+        path_variables = _ini_path_variables(ini_path.parent, root)
+        cp = _read_ini(ini_path, log_overrides=False, path_variables=path_variables)
+        keys = list(_explicit_ini_keys(cp, "system_parameters"))
+        if not keys:
+            _logger.info("No system parameters configured; nothing to do.")
+            return 0
+        cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False,
+                                  path_variables=path_variables)
+        db_name = _docker_default_db_name(cfg) if target == "docker" else _native_default_db_name(cfg)
+        # Resolve and quote every value before connecting. A single transaction
+        # preserves unrelated parameters and rolls back on any SQL error.
+        rows = [f"({_neutralize_sql_literal(key)}, {_neutralize_sql_literal(cp.get('system_parameters', key))})"
+                for key in keys]
+        sql = ("BEGIN;\nSET client_encoding = 'UTF8';\nINSERT INTO ir_config_parameter (key, value) VALUES\n    "
+               + ",\n    ".join(rows)
+               + "\nON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;\nCOMMIT;\n")
+        env = None if target == "docker" else {**os.environ, **_native_pg_env(cfg)}
+        command = _workspace_db_command(target, "psql", "-X", "-w", "-v", "ON_ERROR_STOP=1", "-d", db_name)
+        # SQL and PostgreSQL errors may contain secrets; use stdin, never argv.
+        result = subprocess.run(command, cwd=root, env=env, input=sql.encode("utf-8"),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if result.returncode:
+            _logger.error("Could not apply system parameters to database %s (psql exit %s). "
+                          "Check the database connection and that Odoo is initialized.", db_name, result.returncode)
+            return 1
+        _logger.info("Applied %s system parameter(s) to database %s", len(keys), db_name)
+        return 0
+    except Exception:
+        # Configuration and SQL errors can also contain unredacted values.
+        _logger.error("Could not apply system parameters; check the project configuration and PostgreSQL connection.")
+        return 1
+
+
 def _workspace_restic_environment() -> dict[str, str]:
     env = os.environ.copy()
     repository = env.get("RESTIC_REPOSITORY", "")
@@ -7445,6 +7502,7 @@ def _run_completion_cli(args: list[str]) -> int:
             **{name: _build_odoo_parser(name, workflow_prog)
                for name in _ODOO_COMMANDS},
             "neutralize": _build_neutralize_parser(workflow_prog),
+            "set-system-parameters": _build_set_system_parameters_parser(workflow_prog),
             **{name: _build_backup_restore_parser(name, workflow_prog)
                for name in _BACKUP_RESTORE_COMMANDS},
         }
@@ -7757,6 +7815,12 @@ path = ${{project}}/addons
 
 [neutralize]
 paths = ${{project}}/neutralize
+
+[system_parameters]
+# Odoo system parameters applied with the set-system-parameters command.
+# web.base.url = http://localhost:8069
+# web.base.url.freeze = True
+# report.url = http://localhost:8069
 """
     if target == "venv":
         ini += """
@@ -8273,6 +8337,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         raise SystemExit(_run_odoo_cli(target, argv[0], argv[1:], prog))
     if argv[:1] == ["neutralize"]:
         raise SystemExit(_run_neutralize_cli(target, argv[1:], prog))
+    if argv[:1] == ["set-system-parameters"]:
+        raise SystemExit(_run_set_system_parameters_cli(target, argv[1:], prog))
     if argv[:1] and argv[0] in _BACKUP_RESTORE_COMMANDS:
         raise SystemExit(_run_backup_restore_cli(target, argv[0], argv[1:], prog))
     # All workspace provisioning is explicitly dispatched through `setup`.

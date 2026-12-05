@@ -529,7 +529,7 @@ odoo-compose venv setup --create-venv --create-bundle --allow-dirty-bundle
 
 Copy the ZIP to the target machine and import it into an empty workspace. The original project repository is not needed.
 
-Sensitive values in the bundled configuration, such as database passwords, are cleared and must be provided on the target machine if needed:
+Sensitive values in the bundled configuration, such as database passwords, are cleared. The `[system_parameters]` section is omitted. Provide any required settings on the target machine:
 
 ```bash
 odoo-compose venv setup --create-from-bundle production-bundle.zip \
@@ -678,6 +678,8 @@ Use `odoo-compose <docker|venv> <command> --help` for command-specific help. Run
 <dd><p>Restore a filestore from Restic.</p></dd>
 <dt><a href="#neutralize"><code>neutralize</code></a></dt>
 <dd><p>Neutralize a restored database and run optional SQL.</p></dd>
+<dt><a href="#set-system-parameters"><code>set-system-parameters</code></a></dt>
+<dd><p>Apply configured Odoo system parameters to the database.</p></dd>
 <dt><a href="#completion"><code>completion</code></a></dt>
 <dd><p>Generate terminal completion definitions.</p></dd>
 </dl>
@@ -749,7 +751,7 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 <dt><code>-e</code>, <code>--extra-var</code> <i>KEY=VALUE</i></dt>
 <dd><p>Override or inject a <code>[vars]</code> value; repeatable.</p></dd>
 <dt><code>-S</code>, <code>--set</code> <i>SECTION:KEY=VALUE</i></dt>
-<dd><p>Override or create supported project settings; repeatable. Structured sections accept documented keys; <code>[config]</code> accepts standard Odoo options except <code>addons_path</code>.</p></dd>
+<dd><p>Override or create supported project settings; repeatable. Structured sections accept documented keys; <code>[config]</code> accepts standard Odoo options except <code>addons_path</code>, and <code>[system_parameters]</code> accepts arbitrary parameter names.</p></dd>
 <dt><code>--no-configs</code></dt>
 <dd><p>Skip generating config files (Venv workflow).</p></dd>
 <dt><code>--no-data-dir</code></dt>
@@ -1402,6 +1404,40 @@ Reapply the INI layers before running neutralization. Use `\${section:option}` t
 
 For a complete restore workflow, see [Working with production backups](#5-working-with-production-backups).
 
+### `set-system-parameters`
+
+Apply the [system parameters](#system_parameters) defined in `odoo-project.ini` to an existing Odoo database. The command creates missing parameters and updates existing ones, leaving other parameters unchanged. If no parameters are configured, it does nothing.
+
+This works directly with PostgreSQL, without loading Odoo. Stop Odoo before applying the parameters and keep PostgreSQL running, so Odoo picks up the changes when it starts again.
+
+**Usage**
+
+```text
+odoo-compose docker set-system-parameters [ROOT|INI] [-r ROOT]
+odoo-compose venv set-system-parameters [ROOT|INI] [-r ROOT]
+```
+
+**Arguments**
+
+<dl class="cli-reference">
+<dt><code>ROOT|INI</code></dt>
+<dd><p>Optional workspace directory or local project INI (see <a href="#choosing-a-workspace-directory">choosing a workspace directory</a>).</p></dd>
+</dl>
+
+**Options**
+
+<dl class="cli-reference">
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Override workspace selection.</p></dd>
+</dl>
+
+**Examples**
+
+```bash
+odoo-compose docker set-system-parameters
+odoo-compose venv set-system-parameters
+```
+
 ### `completion`
 
 Generate shell-completion definitions. See [Shell autocompletion](#shell-autocompletion) for activation instructions.
@@ -1434,6 +1470,7 @@ Supported INI sections (only `[odoo]` is required):
 - [`[docker.share.<name>]`](#dockersharename) — host directory mounts
 - [`[neutralize]`](#neutralize-1) — custom SQL script directories
 - [`[config]`](#config) — Odoo server configuration
+- [`[system_parameters]`](#system_parameters) — Odoo system parameters stored in the database
 
 ### General rules
 
@@ -1441,7 +1478,7 @@ Supported INI sections (only `[odoo]` is required):
 - `-i / --include` adds INI layers in order; later layers override earlier ones, including entire multiline values.
 - Use `${section:option}` for INI interpolation and `${vars:name}` for reusable values. Escape references with a backslash (e.g. `\${section:key}` or `\${project}`) to keep them literal.
 - `-e / --extra-var KEY=VALUE` overrides or injects `[vars]` values.
-- `-S / --set SECTION:KEY=VALUE` overrides or creates supported options. Structured sections accept documented keys only; `[config]` accepts standard Odoo options except `addons_path`.
+- `-S / --set SECTION:KEY=VALUE` overrides or creates supported options. Structured sections accept documented keys only; `[config]` accepts standard Odoo options except `addons_path`, and `[system_parameters]` accepts arbitrary parameter names.
 - Lists such as `requirements`, `constraints`, `build_constraints`, `requirements_ignore` and `paths` use multiline values.
 
 ### Built-in path variables
@@ -1660,6 +1697,23 @@ db_user = odoo
 db_password = odoo
 http_port = 8069
 ```
+
+### `[system_parameters]`
+
+Set Odoo system parameters stored in the database, rather than server options in `[config]`. For example:
+
+```ini
+[system_parameters]
+web.base.url = https://example.com
+web.base.url.freeze = True
+report.url = http://127.0.0.1:8069
+```
+
+Use lowercase parameter names and text values. An empty value sets an empty string; it does not delete the parameter. INI variables, configuration layers and `setup --set system_parameters:KEY=VALUE` work as usual.
+
+After changing your project configuration, run [`setup`](#setup) to refresh the effective INI, then [`set-system-parameters`](#set-system-parameters) to apply the settings. Neither setup nor update changes these database parameters automatically. All configured parameters are applied in a single transaction.
+
+Keep sensitive values in a local configuration layer. System parameter values are hidden in configuration logs, but are stored in the effective INI. The `[system_parameters]` section is not included in portable bundles; configure it separately on the target machine.
 
 ---
 
