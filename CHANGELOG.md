@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Prevent accidental use of the wrong Docker containers by enforcing a consistent project name.
+
 ## 1.28.2 (2026-12-05)
 
 ### Added

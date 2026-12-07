@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import json
 import os
 import unittest
@@ -12,7 +13,7 @@ import threading
 import pytest
 
 from odoo_devops_tools import odoo_compose as odt
-from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok, make_nested_addons, write_addon_project
+from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok, project, make_nested_addons, write_addon_project
 from tests.test_git import git
 
 
@@ -280,10 +281,12 @@ class IniSourceTests(WorkspaceTest):
                 self.assertIn(f"layer #1: {base.resolve()}", output)
                 self.assertNotIn("other INI files exist", output)
                 self.assertEqual(original, base.read_bytes())
-                self.assertEqual(original, effective.read_bytes())
                 if workflow == "docker":
+                    self.assertTrue(effective.read_bytes().startswith(original))
+                    self.assertRegex(effective.read_text(), r"(?m)^project_name = [a-z0-9_-]+$")
                     self.assertIn('"8071:8069"', (workspace / "compose.yaml").read_text(encoding="utf-8"))
                 else:
+                    self.assertEqual(original, effective.read_bytes())
                     self.assertIn("http_port = 8071", (workspace / "odoo-configs/odoo-server.conf").read_text(encoding="utf-8"))
 
                 local = workspace / "odoo-project-local.ini"
@@ -616,3 +619,41 @@ def test_system_parameters_layers_and_overrides(tmp_path, workflow):
     assert "custom.setting" in resolved and "******" in resolved
     conf = workspace / ("docker/local/configs/odoo.conf" if workflow == "docker" else "odoo-configs/odoo-server.conf")
     assert "custom.setting" not in conf.read_text(encoding="utf-8")
+
+
+def test_explicit_ini_keys_exclude_defaults():
+    cp = configparser.ConfigParser()
+    cp.read_string("[DEFAULT]\nshared = x\n[config]\ndb_name = test_db\n")
+    assert list(odt._explicit_ini_keys(cp, "config")) == ["db_name"]
+    assert odt._parse_odoo_config(cp) == {"db_name": "test_db"}
+    assert list(odt._explicit_ini_keys(cp, "missing")) == []
+
+
+def test_parse_project_sections(tmp_path):
+    cfg = project(tmp_path, "\n[virtualenv]\nrequirements = demo==1\n"
+                  "[addons.example]\nrepo = https://example.com/repo.git\nbranch = 19.0\n"
+                  "[docker.share.logs]\nsource = ./logs\ntarget = /mnt/logs\n"
+                  "[config]\ndb_name = example\n")
+    assert cfg.odoo.branch == "19.0"
+    assert cfg.virtualenv.explicit_requirements == ["demo==1"]
+    assert cfg.addons["example"].branch == "19.0"
+    assert cfg.docker.shares["logs"].target == "/mnt/logs"
+    assert cfg.config == {"db_name": "example"}
+
+
+@pytest.mark.parametrize("name,valid", [("a_1-b.c", True), ("a" * 63, True),
+    ("a" * 64, False), ("", False), ("../db", False), ("a/b", False), ("ž", False)])
+def test_db_name_validation(name, valid):
+    assert odt._valid_db_name(name) is valid
+    if valid:
+        assert odt._validate_db_name(name) == name
+    else:
+        with pytest.raises(Exception, match="Invalid.*db_name"):
+            odt._validate_db_name(name)
+
+
+def test_db_name_default_policies(tmp_path):
+    cfg = project(tmp_path)
+    assert odt._docker_default_db_name(cfg) == "odoo"
+    with pytest.raises(Exception, match="Native database commands require"):
+        odt._native_default_db_name(cfg)

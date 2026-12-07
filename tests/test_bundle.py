@@ -4,8 +4,9 @@ import configparser
 import hashlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import zipfile
 
 import pytest
@@ -127,14 +128,19 @@ def test_bundle_preserves_subdirectory_and_source_root(tmp_path):
     assert str(modules) in conf.get("options", "addons_path").split(",")
 
 
-@pytest.mark.parametrize("name", [
-    "odoo/C:outside.txt", "odoo/file.txt:stream", "odoo/dir/D:/outside.txt",
-    "odoo/CON", "odoo/dir/nul.txt", "odoo/COM¹.txt", "odoo/LPT9",
-    "odoo/trailing.", "odoo/trailing ", "odoo/a?b", "odoo/a\x00b",
-    "odoo/a/../outside", "odoo//x", "odoo/./x", "odoo\\x",
+@pytest.mark.parametrize("name, error", [
+    ("../escape", "Unsafe path"), ("/odoo/file", "Unsafe path"),
+    ("odoo/a/../outside", "Unsafe path"), ("odoo//x", "Unsafe path"),
+    ("odoo/./x", "Unsafe path"), ("odoo\\file", "Unsafe path"),
+    ("odoo/C:outside.txt", "Unsafe path"), ("odoo/file.txt:stream", "Unsafe path"),
+    ("odoo/dir/D:/outside.txt", "Unsafe path"), ("odoo/CON", "Unsafe path"),
+    ("odoo/dir/nul.txt", "Unsafe path"), ("odoo/COM¹.txt", "Unsafe path"),
+    ("odoo/LPT9", "Unsafe path"), ("odoo/trailing.", "Unsafe path"),
+    ("odoo/trailing ", "Unsafe path"), ("odoo/a?b", "Unsafe path"),
+    ("odoo/a\x00b", "Unsafe path"), ("other/file", "Unsupported"),
 ])
-def test_bundle_rejects_unsafe_windows_and_ambiguous_paths(name):
-    with pytest.raises(Exception, match="Unsafe path"):
+def test_bundle_rejects_unsafe_paths(name, error):
+    with pytest.raises(Exception, match=error):
         odt._validate_bundle_member(zipfile.ZipInfo(name))
 
 
@@ -201,6 +207,32 @@ custom.setting = arbitrary-secret
     assert restored.get("config", "db_password") == ""
     assert not restored.has_section("system_parameters")
     assert "arbitrary-secret" not in imported.read_text(encoding="utf-8")
+
+
+def test_bundle_rejects_normalized_backslash_path():
+    info = zipfile.ZipInfo("odoo\\file")
+    # Simulate Windows normalization even when running on Linux.
+    info.filename = "odoo/file"
+    with pytest.raises(Exception, match="Unsafe"):
+        odt._validate_bundle_member(info)
+
+
+def test_bundle_member_and_checksum(tmp_path):
+    assert odt._validate_bundle_member(zipfile.ZipInfo("odoo/requirements.txt")) == PurePosixPath("odoo/requirements.txt")
+    link = zipfile.ZipInfo("odoo/link")
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    with pytest.raises(Exception, match="Symbolic links"):
+        odt._validate_bundle_member(link)
+    for name in ("odoo", "odoo-addons", "wheelhouse"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "odoo-project.ini").write_text("[odoo]\nversion = 19.0\n", encoding="utf-8")
+    lock = tmp_path / "wheelhouse" / "all-requirements.lock.txt"
+    lock.write_bytes(b"package==1\n")
+    manifest = {"files": odt._bundle_file_manifest(tmp_path)}
+    odt._verify_extracted_bundle(tmp_path, manifest)
+    lock.write_bytes(b"package==2\n")
+    with pytest.raises(Exception, match="checksum failed"):
+        odt._verify_extracted_bundle(tmp_path, manifest)
 
 
 if __name__ == "__main__":

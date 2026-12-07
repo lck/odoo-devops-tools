@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import unittest
+from unittest.mock import patch
 
 import pytest
 
 from odoo_devops_tools import odoo_compose as odt
-from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok
+from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok, project, run
 from tests.conftest import command, windows_native_available
 from tests.integration_support import (
     cli as e2e_cli, execute, expect_modules, pg, require, run_scenario, write_ini,
@@ -174,12 +177,88 @@ def test_real_windows_native_workflow(monkeypatch):
     run_scenario(native)
 
 
-def test_native_explicit_database_name_still_supported(tmp_path):
-    project = tmp_path / "project"
-    ok(cli("venv", "init", project, "--set", "config:db_name=custom_db"))
-    ok(cli("venv", "setup", cwd=project))
-    cfg = odt.load_project_config(project / "workspace/odoo-project.ini", log_resolved=False)
-    assert cfg.config["db_name"] == "custom_db"
+@pytest.mark.parametrize("platform_name,folder,extension", [("nt", "Scripts", ".exe"), ("posix", "bin", "")])
+def test_venv_executable_platform_paths(tmp_path, platform_name, folder, extension):
+    # Use an already constructed Path; no platform-specific filesystem needed.
+    expected = tmp_path / folder / ("click-odoo" + extension)
+    with patch.object(odt.os, "name", platform_name):
+        actual = odt._venv_executable(tmp_path, "click-odoo")
+    assert actual == expected
+
+
+def test_workspace_data_dir_resolution(tmp_path):
+    cfg = project(tmp_path, "\n[config]\ndata_dir = data/custom\ndb_name = db\n")
+    layout = odt.Layout.from_root(tmp_path)
+    assert layout.venv_dir == tmp_path / "venv"
+    assert layout.project_ini == tmp_path / "odoo-project.ini"
+    assert layout.state_dir == tmp_path / ".odt-env"
+    assert odt._workspace_filestore_path("venv", tmp_path, cfg, "db") == tmp_path.resolve() / "data/custom/filestore/db"
+    assert odt._workspace_filestore_path("docker", tmp_path, cfg, "db") == "/var/lib/odoo/filestore/db"
+
+
+def test_native_command_builder(tmp_path):
+    cfg = project(tmp_path)
+    layout = odt.Layout.from_root(tmp_path)
+    layout.conf_path.parent.mkdir()
+    layout.conf_path.touch()
+    python = odt._venv_executable(layout.venv_dir)
+    python.parent.mkdir(parents=True)
+    python.touch()
+    layout.odoo_dir.mkdir()
+    odoo_bin = layout.odoo_dir / "odoo-bin"
+    odoo_bin.touch()
+    cmd = odt._build_native_odoo_command("test", tmp_path, cfg, argparse.Namespace(), ["-i", "base"])
+    assert cmd == [str(python), str(odoo_bin), "-c", str(layout.conf_path),
+                   "--test-enable", "--stop-after-init", "-i", "base"]
+
+
+def test_native_filestore_replacement(tmp_path):
+    store = tmp_path / "filestore"
+    store.mkdir()
+    (store / "old").touch()
+    with pytest.raises(odt._WorkspaceOperationError, match="Use --force"):
+        odt._check_filestore_restore("venv", tmp_path, "db", str(store), False)
+    assert (store / "old").exists()
+    odt._prepare_native_filestore(str(store))
+    assert store.is_dir() and not list(store.iterdir())
+
+
+def test_postgres_binary_directory_uses_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("POSTGRES_BIN", "tools/pgsql")
+    name = "psql.exe" if odt.os.name == "nt" else "psql"
+    assert odt._workspace_postgres_command("psql") == str(tmp_path.resolve() / "tools/pgsql" / name)
+    monkeypatch.delenv("POSTGRES_BIN")
+    assert odt._workspace_postgres_command("psql") == name
+
+
+class NativeLifecycle(WorkspaceTest):
+    def test_up_down_status_and_stale_pid(self):
+        odoo = self.ws / "odoo"
+        odoo.mkdir()
+        (odoo / "odoo-bin").write_text("import time\nprint('Odoo started', flush=True)\nwhile True: time.sleep(.5)\n")
+        self.project("[odoo]\nversion = 19.0\npath = odoo\n[config]\ndb_name = lifecycle_test\n")
+        ok(run(sys.executable, "-m", "venv", self.ws / "venv", timeout=180))
+
+        def invoke(*args):
+            return self.invoke("venv", *args)
+
+        state = self.ws / ".odt-env/odoo-process.json"
+        self.addCleanup(lambda: cli("venv", "down", "--root", self.ws))
+        self.assertIn("stopped", ok(invoke("status")))
+        self.assertIn("started", ok(invoke("up")))
+        first = json.loads(state.read_text())
+        self.assertIn("running", ok(invoke("status")))
+        self.assertIn("already running", ok(invoke("up")))
+        self.project("[odoo]\nversion = 19.0\npath = odoo\n[config]\ndb_name = lifecycle_test\nlog_level = debug\n")
+        self.assertIn("started", ok(invoke("up")))
+        second = json.loads(state.read_text())
+        self.assertNotEqual(first["identity"], second["identity"])
+        self.assertIn("stopped", ok(invoke("down")))
+        self.assertIn("already stopped", ok(invoke("down")))
+        state.write_text(json.dumps(dict(pid=os.getpid(), root=str(self.ws), identity="wrong")))
+        self.assertIn("stale", ok(invoke("status")))
+        self.assertIn("already stopped", ok(invoke("down")))
 
 
 if __name__ == "__main__":

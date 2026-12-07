@@ -1012,11 +1012,21 @@ def _save_workspace_ini(
         *, strip_workspace: Optional[bool] = None,
         resolve_all: bool = False,
         path_variables: Optional[dict[str, str]] = None,
+        docker: bool = False,
 ) -> None:
     """Materialize ROOT/odoo-project.ini without modifying a separate source."""
     if path_variables is None:
         path_variables = _ini_path_variables(source_ini.parent, workspace_ini.parent)
     cp = _read_ini(source_ini, vars_overrides, ini_overrides, path_variables=path_variables)
+    if docker:
+        project_name, needs_persistence = _resolve_docker_project_name(cp, workspace_ini.parent)
+        if needs_persistence:
+            # Keep caller-owned CLI overrides intact for the provisioning audit.
+            ini_overrides = {section: dict(values) for section, values in (ini_overrides or {}).items()}
+            ini_overrides.setdefault("docker", {})["project_name"] = project_name
+            if not cp.has_section("docker"):
+                cp.add_section("docker")
+            cp.set("docker", "project_name", project_name)
     _parse_project_config(cp)
     original = source_ini.read_bytes().decode("utf-8")
     updated = _update_ini_values_preserving_layout(original, vars_overrides, ini_overrides)
@@ -1092,6 +1102,24 @@ def _generated_workspace_db_name(root: Path) -> str:
     digest = hashlib.sha256(os.fsencode(str(root.resolve()))).hexdigest()[:10]
     # PostgreSQL identifiers are at most 63 bytes; the slug is ASCII-only.
     return f"{slug[:52]}_{digest}"
+
+
+def _generated_docker_project_name(root: Path) -> str:
+    return _generated_workspace_db_name(root).replace("_", "-")
+
+
+def _resolve_docker_project_name(cp: configparser.ConfigParser, root: Path) -> tuple[str, bool]:
+    """Select a name from configuration, never from compose.yaml, then validate it."""
+    explicit = _validate_docker_project_name(cp.get("docker", "project_name", fallback=""))
+    name = explicit
+    if name is None:
+        workspace_ini = root / _DEFAULT_PROJECT_INI_NAME
+        if workspace_ini.is_file():
+            previous = _read_ini(workspace_ini, log_overrides=False)
+            name = _validate_docker_project_name(previous.get("docker", "project_name", fallback=""))
+        name = name or _generated_docker_project_name(root)
+    _validate_existing_docker_project_name(root, name)
+    return name, explicit is None
 
 
 def _persist_native_db_name(
@@ -1336,7 +1364,7 @@ def _validate_docker_project_name(value: str) -> Optional[str]:
     if not name:
         return None
     if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) is None:
-        raise Exception(
+        raise ValueError(
             "Invalid option 'project_name' in section [docker] "
             "(expected lowercase letters, digits, hyphens and underscores, "
             "starting with a lowercase letter or digit)."
@@ -2787,6 +2815,55 @@ def _docker_compose_path(layout: Layout) -> Path:
     return layout.root / "compose.yaml"
 
 
+def _existing_docker_compose_project_name(root: Path) -> Optional[str]:
+    """Read our generated Compose name, or the legacy directory-based default."""
+    path = root / "compose.yaml"
+    if not path.exists() and not path.is_symlink():
+        return None
+    if not path.is_file():
+        raise ValueError(f"Docker Compose path exists but is not a file: {path}")
+
+    # Generated Compose uses block-style YAML. Reject unsupported top-level
+    # syntax instead of guessing the identity of an existing project.
+    error = f"Cannot validate Docker Compose project name in {path} (expected a literal top-level name)."
+    keys = set()
+    name = None
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip() or line.lstrip().startswith("#") or (line == "---" and not keys):
+            continue
+        if line[0].isspace() and keys:
+            continue
+        match = re.fullmatch(r"(?:([\w-]+)|'([\w-]+)'|\"([\w-]+)\")[ \t]*:(.*)", line)
+        if not match:
+            raise ValueError(error)
+        key = next(value for value in match.groups()[:3] if value is not None)
+        if key in keys:
+            raise ValueError(error)
+        keys.add(key)
+        if key == "name":
+            value = re.fullmatch(r"\s*(?:([a-z0-9][a-z0-9_-]*)|'([a-z0-9][a-z0-9_-]*)'|\"([a-z0-9][a-z0-9_-]*)\")\s*(?:#.*)?", match[4])
+            if not value:
+                raise ValueError(error)
+            name = next(part for part in value.groups() if part is not None)
+    if not keys:
+        raise ValueError(error)
+    if name is None:
+        name = re.sub(r"[^a-z0-9_-]", "", root.name.lower()).lstrip("_-")
+    if not name:
+        raise ValueError(error)
+    return name
+
+
+def _validate_existing_docker_project_name(root: Path, name: str) -> None:
+    existing = _existing_docker_compose_project_name(root)
+    if existing is not None and existing != name:
+        raise ValueError(
+            "Docker Compose project name mismatch:\n"
+            f"existing '{existing}', configured or generated '{name}'.\n"
+            f"Set [docker] project_name = {existing} in your {_DEFAULT_PROJECT_INI_NAME}"
+        )
+
+
 def _docker_safe_addon_mount_name(addon_name: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", addon_name.strip()).strip("._-")
     return safe or "addon"
@@ -3270,7 +3347,7 @@ def render_docker_compose(layout: Layout, cfg: ProjectConfig) -> str:
     project_name = (
         _yaml_quote_scalar(cfg.docker.project_name)
         if cfg.docker.project_name is not None
-        else _generated_workspace_db_name(layout.root).replace("_", "-")
+        else _generated_docker_project_name(layout.root)
     )
     return f"""name: {project_name}
 
@@ -3337,8 +3414,9 @@ def write_docker_compose(
     """Write ROOT/compose.yaml, preserving its timestamp if the content is unchanged."""
     path = _docker_compose_path(layout)
 
-    if path.exists() and not path.is_file():
-        raise Exception(f"Docker Compose path exists but is not a file: {path}")
+    _validate_existing_docker_project_name(
+        layout.root, cfg.docker.project_name or _generated_docker_project_name(layout.root),
+    )
 
     source_sha256 = hashlib.sha256(source_ini.read_bytes()).hexdigest()
     header = (
@@ -4955,6 +5033,23 @@ def sync_project(
     )
     root = (root_override or ini_path.parent).resolve()
     layout = Layout.from_root(root)
+    if target == "docker":
+        # docker up and direct callers enter here without CLI source preparation.
+        # Resolve and validate before touching snapshots or provisioning artifacts.
+        effective_path_variables = path_variables or _ini_path_variables(ini_path.parent, root)
+        cp = _read_ini(
+            ini_path, vars_overrides, ini_overrides, log_overrides=False,
+            path_variables=effective_path_variables,
+        )
+        _name, needs_persistence = _resolve_docker_project_name(cp, root)
+        if needs_persistence or not _same_path(ini_path, layout.project_ini) or vars_overrides or ini_overrides:
+            _save_workspace_ini(
+                ini_path, layout.project_ini, vars_overrides, ini_overrides, docker=True,
+                path_variables=effective_path_variables,
+            )
+            ini_path = layout.project_ini
+            vars_overrides = ini_overrides = None
+            source_snapshot_ready = True
     _refresh_last_ini_snapshots(
         layout, ini_path, vars_overrides, ini_overrides,
         source_snapshot_ready=source_snapshot_ready,
@@ -5658,6 +5753,7 @@ def _prepare_included_project_ini(
         vars_overrides: Optional[dict[str, str]],
         ini_overrides: Optional[dict[str, dict[str, str]]],
         path_variables: dict[str, str],
+        *, docker: bool = False,
 ) -> Path:
     """Materialize and merge positional INI + -i/--include layers into ROOT/odoo-project.ini."""
     with tempfile.TemporaryDirectory(prefix="odt-env-ini-layers-") as tmp_dir:
@@ -5687,7 +5783,7 @@ def _prepare_included_project_ini(
             merged_path, output_path, vars_overrides, ini_overrides,
             strip_workspace=not preserve_workspace,
             resolve_all=not (vars_overrides or ini_overrides or preserve_workspace),
-            path_variables=path_variables,
+            path_variables=path_variables, docker=docker,
         )
         _save_ini_layer_source_copies(root, layer_paths)
         _logger.info("Merged %s INI layer(s) into workspace project file: %s", len(layer_paths), output_path)
@@ -6024,7 +6120,7 @@ def _root_for_show_last_run(parser: argparse.ArgumentParser, args: argparse.Name
     return _log_workspace_root(root, "--root" if args.root else "[workspace] root" if declared else "INI directory" if ini_path else "current working directory")
 
 
-def _existing_workspace(parser: argparse.ArgumentParser, opts: argparse.Namespace) -> tuple[Path, Path]:
+def _existing_workspace(parser: argparse.ArgumentParser, opts: argparse.Namespace, target: str) -> tuple[Path, Path]:
     """Select an existing workspace and its local project definition."""
     raw_ini = getattr(opts, "ini", None)
     positional_root = _positional_workspace_root(parser, raw_ini, opts.root)
@@ -6056,6 +6152,14 @@ def _existing_workspace(parser: argparse.ArgumentParser, opts: argparse.Namespac
             parser.error(f"Failed to read project configuration: {ini}: {exc}")
         if has_routing:
             _logger.warning("Ignoring [workspace] root in effective configuration: %s", ini)
+    if target == "docker":
+        try:
+            cp = _read_ini(ini, log_overrides=False,
+                           path_variables=_ini_path_variables(ini.parent, root))
+            _resolve_docker_project_name(cp, root)
+        except (OSError, ValueError, configparser.Error) as exc:
+            _logger.error("%s", exc)
+            raise SystemExit(1)
     return root, ini
 
 
@@ -6144,7 +6248,7 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
     """Neutralize an existing workspace directly from the installed CLI."""
     parser = _build_neutralize_parser(prog)
     opts = parser.parse_args(args)
-    root, ini_path = _existing_workspace(parser, opts)
+    root, ini_path = _existing_workspace(parser, opts, target)
 
     try:
         cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False,
@@ -6352,7 +6456,7 @@ def _build_set_system_parameters_parser(prog: str) -> argparse.ArgumentParser:
 def _run_set_system_parameters_cli(target: str, args: list[str], prog: str) -> int:
     parser = _build_set_system_parameters_parser(prog)
     opts = parser.parse_args(args)
-    root, ini_path = _existing_workspace(parser, opts)
+    root, ini_path = _existing_workspace(parser, opts, target)
     try:
         path_variables = _ini_path_variables(ini_path.parent, root)
         cp = _read_ini(ini_path, log_overrides=False, path_variables=path_variables)
@@ -6702,7 +6806,7 @@ def _run_backup_restore_cli(target: str, action: str, args: list[str], prog: str
         opts.restic_args = extra + opts.restic_args
     else:
         opts = parser.parse_args(args)
-    root, ini_path = _existing_workspace(parser, opts)
+    root, ini_path = _existing_workspace(parser, opts, target)
 
     try:
         cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False,
@@ -6828,7 +6932,7 @@ def _run_odoo_cli(target: str, action: str, args: list[str], prog: str) -> int:
     opts, passthrough = parser.parse_known_args(args if args and not args[0].startswith("-") else ["", *args])
     if passthrough and passthrough[0] == "--":
         passthrough = passthrough[1:]
-    root, ini = _existing_workspace(parser, opts)
+    root, ini = _existing_workspace(parser, opts, target)
 
     try:
         cfg = load_project_config(ini, log_resolved=False, log_overrides=False,
@@ -7150,7 +7254,7 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
 def _run_lifecycle_cli(target: str, action: str, args: list[str], prog: str) -> int:
     parser = _build_lifecycle_parser(action, prog, target)
     opts = parser.parse_args(args)
-    root, ini = _existing_workspace(parser, opts)
+    root, ini = _existing_workspace(parser, opts, target)
 
     try:
         if target == "docker":
@@ -7999,7 +8103,7 @@ def _prepare_setup_source(
                 root_override,
                 vars_overrides=vars_overrides,
                 ini_overrides=ini_overrides,
-                path_variables=path_variables,
+                path_variables=path_variables, docker=target == "docker",
             )
             source_snapshot_ready = True
         except Exception as e:
@@ -8035,7 +8139,7 @@ def _prepare_setup_source(
                     _save_workspace_ini(
                         remote_ini, default_ini_path, vars_overrides, ini_overrides,
                         strip_workspace=True, resolve_all=not (vars_overrides or ini_overrides),
-                        path_variables=path_variables,
+                        path_variables=path_variables, docker=target == "docker",
                     )
                 ini_path = default_ini_path
                 source_snapshot_ready = True
@@ -8072,7 +8176,7 @@ def _prepare_setup_source(
                 if not same_source or vars_overrides or ini_overrides or has_path_references:
                     _save_workspace_ini(
                         ini_path, default_ini_path, vars_overrides, ini_overrides,
-                        path_variables=path_variables,
+                        path_variables=path_variables, docker=target == "docker",
                     )
                     ini_path = default_ini_path
                     source_snapshot_ready = True

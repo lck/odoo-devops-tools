@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -9,10 +10,13 @@ import re
 import shutil
 import subprocess
 import time
+import unittest
+from unittest.mock import patch
 
 import pytest
 
-from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok
+from odoo_devops_tools import odoo_compose as odt
+from tests.common import DEFAULT_INI, WorkspaceTest, cli, fails, ok, project
 from tests.integration_support import (
     cli as e2e_cli, execute, expect_modules, require, run_scenario, write_ini,
 )
@@ -38,16 +42,96 @@ class DockerGeneration(WorkspaceTest):
         self.assertIn('\nname: "test96"\n', compose.read_text())
         self.assertIn("project_name = test96", (self.ws / "odoo-project.ini").read_text())
 
-    def test_compose_project_name_override_and_reset(self):
-        self.setup_ws("docker")
+    def test_compose_project_name_override_and_empty_value(self):
+        self.setup_ws("docker", "--set", "docker:project_name=my-project_2")
         compose = self.ws / "compose.yaml"
-        default_name = re.search(r"^name: .+$", compose.read_text(), re.M)[0]
-        for name in ("my-project_2", "123", "null"):
+        ini = self.ws / "odoo-project.ini"
+        original = (ini.read_bytes(), compose.read_bytes())
+        for name in ("123", "null"):
             with self.subTest(name=name):
-                self.setup_ws("docker", "--set", f"docker:project_name={name}")
-                self.assertIn(f'\nname: "{name}"\n', compose.read_text())
+                fails(self.invoke("docker", "setup", "--set", f"docker:project_name={name}"),
+                      "Docker Compose project name mismatch")
+                self.assertEqual((ini.read_bytes(), compose.read_bytes()), original)
         self.setup_ws("docker", "--set", "docker:project_name=")
-        self.assertIn(f"\n{default_name}\n", compose.read_text())
+        self.assertIn("project_name = my-project_2", ini.read_text())
+        self.assertIn('name: "my-project_2"', compose.read_text())
+
+    def test_explicit_compose_name_on_first_setup(self):
+        for name in ("123", "null"):
+            with self.subTest(name=name):
+                workspace = self.root / name
+                self.project(where=workspace)
+                ok(self.invoke("docker", "setup", "--set", f"docker:project_name={name}", root=workspace))
+                self.assertIn(f'name: "{name}"', (workspace / "compose.yaml").read_text())
+
+    def test_existing_generated_name_is_saved_on_upgrade(self):
+        self.setup_ws("docker")
+        ini = self.ws / "odoo-project.ini"
+        compose = self.ws / "compose.yaml"
+        name = re.search(r"^project_name = (.+)$", ini.read_text(), re.M)[1]
+        # Simulate the old version: generated name in Compose, absent from INI.
+        ini.write_text(DEFAULT_INI)
+        compose.write_text(compose.read_text().replace(f'name: "{name}"', f"name: {name}"))
+        self.setup_ws("docker")
+        self.assertIn(f"project_name = {name}", ini.read_text())
+        self.assertIn(f'name: "{name}"', compose.read_text())
+
+    def test_generated_compose_project_name_persisted_after_move_and_refresh(self):
+        self.setup_ws("docker")
+        ini = self.ws / "odoo-project.ini"
+        name = re.search(r"^project_name = (.+)$", ini.read_text(), re.M)[1]
+        moved = self.root / "moved"
+        self.ws.rename(moved)
+        self.ws = moved
+        external = self.project(DEFAULT_INI, self.root / "external")
+        ok(cli("docker", "setup", external, "--root", moved))
+        self.assertIn(f"project_name = {name}", (moved / ini.name).read_text())
+        self.assertIn(f'name: "{name}"', (moved / "compose.yaml").read_text())
+        self.assertEqual(external.read_text(), DEFAULT_INI)
+
+    def test_legacy_compose_name_requires_explicit_configuration(self):
+        ini = self.ws / "odoo-project.ini"
+        compose = self.ws / "compose.yaml"
+        for content in ("name: 'legacy' # comment\nservices: {}\n", "services: {}\n"):
+            with self.subTest(content=content):
+                ini.write_text(DEFAULT_INI)
+                compose.write_text(content)
+                original = (ini.read_bytes(), compose.read_bytes())
+                expected = "legacy" if content.startswith("name:") else "workspace"
+                fails(self.invoke("docker", "setup"), f"Set [docker] project_name = {expected}")
+                fails(self.invoke("docker", "up"), "Docker Compose project name mismatch")
+                self.assertEqual((ini.read_bytes(), compose.read_bytes()), original)
+                self.setup_ws("docker", "--set", f"docker:project_name={expected}")
+                self.assertIn(f'name: "{expected}"', compose.read_text())
+
+    def test_project_name_mismatch_from_external_and_included_ini(self):
+        self.setup_ws("docker", "--set", "docker:project_name=original")
+        ini = self.ws / "odoo-project.ini"
+        compose = self.ws / "compose.yaml"
+        original = (ini.read_bytes(), compose.read_bytes())
+        external = self.project(DEFAULT_INI + "[docker]\nproject_name = other\n", self.root / "external")
+        layer = self.root / "layer.ini"
+        layer.write_text("[docker]\nproject_name = other\n")
+        for args in ((external,), (ini, "-i", layer)):
+            with self.subTest(args=args):
+                fails(cli("docker", "setup", *args, "--root", self.ws),
+                      "Set [docker] project_name = original")
+                self.assertEqual((ini.read_bytes(), compose.read_bytes()), original)
+        layer.write_text("[docker]\nproject_name =\n")
+        ok(cli("docker", "setup", ini, "-i", layer, "--root", self.ws))
+        self.assertIn("project_name = original", ini.read_text())
+
+    def test_quoted_compose_key_and_unsupported_yaml(self):
+        ini = self.ws / "odoo-project.ini"
+        compose = self.ws / "compose.yaml"
+        for content, message in (
+                ('"name": "legacy"\nservices: {}\n', "Set [docker] project_name = legacy"),
+                ('{name: legacy, services: {}}\n', "Cannot validate Docker Compose project name")):
+            with self.subTest(content=content):
+                compose.write_text(content)
+                original = (ini.read_bytes(), compose.read_bytes())
+                fails(self.invoke("docker", "setup"), message)
+                self.assertEqual((ini.read_bytes(), compose.read_bytes()), original)
 
     def test_invalid_compose_project_names(self):
         self.setup_ws("docker")
@@ -334,3 +418,192 @@ def docker(root: Path):
 def test_real_docker_workflow(linux_docker):
     """Real Docker + Odoo, OCA modules, Mailpit, backups, restores, Restic."""
     run_scenario(docker)
+
+
+def test_render_dockerfile_matches_writer(tmp_path):
+    cfg = project(tmp_path)
+    kwargs = dict(has_constraints=True, has_build_constraints=True, include_addons=True, include_config=True)
+    content = odt.render_dockerfile(cfg, **kwargs)
+    assert "COPY requirements/constraints.txt" in content
+    assert "COPY requirements/build-constraints.txt" in content
+    path = odt.write_dockerfile(tmp_path, cfg, **kwargs)
+    assert path.read_text(encoding="utf-8") == content
+
+
+def test_docker_command_builder(tmp_path):
+    cfg = project(tmp_path, "\n[config]\ndb_name = demo\n")
+    with patch.object(odt, "_workspace_docker_command", return_value=["docker"]):
+        cmd = odt._build_docker_odoo_command("test", cfg, argparse.Namespace(), ["-i", "base"])
+        assert cmd == ["docker", "compose", "run", "--rm", "--no-deps", "-T", "odoo", "--", "-c",
+                       "/etc/odoo/odoo.conf", "-d", "demo", "--test-enable", "--stop-after-init", "-i", "base"]
+        cmd = odt._build_docker_odoo_command("update", cfg, argparse.Namespace(all=True), [])
+        assert cmd[-1] == "--update-all"
+
+
+def test_filestore_guard_keeps_docker_user_distinction(tmp_path):
+    with patch.object(odt, "_workspace_docker_command", return_value=["docker"]), \
+            patch.object(odt, "_workspace_command", return_value=b"exists") as run:
+        with pytest.raises(odt._WorkspaceOperationError, match="Use --force"):
+            odt._check_filestore_restore("docker", tmp_path, "db", "/path", False)
+        assert "--user" not in run.call_args.args[0]
+        odt._check_filestore_restore("docker", tmp_path, "db", "/path", True, user_args=("--user", "0:0"))
+        cmd = run.call_args.args[0]
+        assert cmd[cmd.index("--user") + 1] == "0:0"
+
+
+def test_runtime_commands_reject_project_name_mismatch(tmp_path, caplog):
+    ini = tmp_path / "odoo-project.ini"
+    ini.write_text(DEFAULT_INI + "[docker]\nproject_name = other\n")
+    compose = tmp_path / "compose.yaml"
+    compose.write_text("name: original\nservices: {}\n")
+    original = (ini.read_bytes(), compose.read_bytes())
+    commands = [
+        ("down",), ("status",), ("run",), ("shell",), ("update",), ("test",),
+        ("neutralize",), ("neutralize", "--dry-run"), ("set-system-parameters",),
+        ("backup-db",), ("restore-db", "backup.dump"),
+        ("backup-filestore",), ("restore-filestore", "backup.tar.gz"),
+        ("backup-filestore-restic",), ("restore-filestore-restic",), ("restic", "snapshots"),
+    ]
+    with patch.object(odt, "_workspace_docker_command") as docker, \
+            patch.object(odt.subprocess, "run") as execute:
+        for action, *args in commands:
+            caplog.clear()
+            with pytest.raises(SystemExit) as exc:
+                odt.main(["docker", action, "--root", str(tmp_path), *args])
+            assert exc.value.code == 1, action
+            assert "Docker Compose project name mismatch" in caplog.text, action
+            assert "Set [docker] project_name = original" in caplog.text, action
+            assert (ini.read_bytes(), compose.read_bytes()) == original
+            assert set(tmp_path.iterdir()) == {ini, compose}
+        docker.assert_not_called()
+        execute.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["explicit", "generated", "saved", "legacy"])
+def test_runtime_project_name_validation_does_not_save_ini(tmp_path, mode):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    ini = root / "odoo-project.ini"
+    compose = root / "compose.yaml"
+    name = odt._generated_docker_project_name(root) if mode == "generated" else "workspace"
+    ini.write_text(DEFAULT_INI if mode == "generated" else DEFAULT_INI + f"[docker]\nproject_name = {name}\n")
+    compose.write_text("services: {}\n" if mode == "legacy" else f"name: {name}\nservices: {{}}\n")
+    source = ini
+    if mode == "saved":
+        source = tmp_path / "external.ini"
+        source.write_text(DEFAULT_INI + "[docker]\nproject_name =\n")
+    original = (ini.read_bytes(), compose.read_bytes(), source.read_bytes())
+    with patch.object(odt, "_workspace_command") as execute:
+        assert odt._run_lifecycle_cli("docker", "status", [str(source), "--root", str(root)], "odoo-compose") == 0
+        assert execute.call_args.args[0][-2:] == ["ps", "-a"]
+        assert execute.call_args.args[1] == root.resolve()
+    assert (ini.read_bytes(), compose.read_bytes(), source.read_bytes()) == original
+    assert set(root.iterdir()) == {ini, compose}
+
+
+def test_venv_ignores_docker_project_name_mismatch(tmp_path):
+    (tmp_path / "odoo-project.ini").write_text(DEFAULT_INI + "[docker]\nproject_name = other\n")
+    (tmp_path / "compose.yaml").write_text("name: original\nservices: {}\n")
+    with patch.object(odt, "_run_native_lifecycle", return_value=0) as execute:
+        assert odt._run_lifecycle_cli("venv", "status", [str(tmp_path)], "odoo-compose") == 0
+        execute.assert_called_once()
+
+
+@unittest.skipIf(os.name == "nt", "Fake POSIX docker executable; Windows generation is tested elsewhere")
+class DockerLifecycle(WorkspaceTest):
+    def setUp(self):
+        super().setUp()
+        self.project()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.log = self.root / "docker.log"
+        (self.bin / "docker").write_text("""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+case "$*" in
+  'compose ps -q odoo')
+    [[ ! -f "${FAKE_DOCKER_LOG}.started" ]] || echo fake-container
+    ;;
+  'compose up '*) touch "${FAKE_DOCKER_LOG}.started" ;;
+  'compose down') rm -f "${FAKE_DOCKER_LOG}.started" ;;
+esac
+""")
+        (self.bin / "docker").chmod(0o755)
+        self.env = dict(FAKE_DOCKER_LOG=str(self.log), PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
+
+    def command(self, name, *args):
+        return ok(cli("docker", name, *args, "--root", self.ws, env=self.env))
+
+    def test_up_rejects_name_change_before_running_docker(self):
+        self.command("up")
+        compose = self.ws / "compose.yaml"
+        ini = self.project("[odoo]\nversion = 19.0\n[docker]\nproject_name = other\n")
+        original = (ini.read_bytes(), compose.read_bytes(), self.log.read_bytes())
+        fails(cli("docker", "up", "--root", self.ws, env=self.env),
+              "Docker Compose project name mismatch")
+        self.assertEqual((ini.read_bytes(), compose.read_bytes(), self.log.read_bytes()), original)
+
+    def test_regeneration_selective_recreate_build_and_down(self):
+        self.command("status")
+        self.assertIn("compose ps -a", self.log.read_text())
+        self.command("up")
+        self.assertIn("compose up -d --wait", self.log.read_text())
+        self.assertTrue((self.ws / "compose.yaml").exists())
+        self.command("up")
+        self.assertNotIn("--force-recreate", self.log.read_text())
+        self.project("[odoo]\nversion = 19.0\n[config]\ndev_mode = all\n")
+        self.command("setup", self.ws / "odoo-project.ini")
+        self.command("up")
+        self.assertIn("--no-deps --force-recreate odoo", self.log.read_text())
+        self.command("up", "--build", "--recreate")
+        self.assertIn("compose up -d --wait --build", self.log.read_text())
+        self.assertEqual(self.log.read_text().count("--force-recreate odoo"), 2)
+        self.command("down")
+        self.assertIn("compose down", self.log.read_text())
+        self.assertNotIn("--volumes", self.log.read_text())
+
+
+def docker_source(root: Path):
+    """Docker image running a Git checkout of Odoo 19 instead of the packaged Odoo."""
+    ws = root / "docker-source"
+    ws.mkdir()
+    (ws / "odoo-project.ini").write_text("[odoo]\nversion = 19.0\n", encoding="utf-8")
+    try:
+        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--sync-all",
+            "--set", "odoo:version=19.0",
+            "--set", "virtualenv:constraints=packaging<1000",
+            "--set", "docker:odoo_source=workspace")
+        require(ws / "odoo/.git")
+        require(ws / "odoo/odoo-bin")
+        constraints = ws / "docker/local/requirements/constraints.txt"
+        require(constraints)
+        assert "packaging<1000" in constraints.read_text()
+        dockerfile = (ws / "docker/local/Dockerfile").read_text()
+        assert "ENV PYTHONPATH=/opt/odoo" in dockerfile
+        execute("docker", "compose", "config", "--quiet", cwd=ws)
+        execute("docker", "compose", "build", "odoo", cwd=ws)
+        # The Odoo image entrypoint waits for PostgreSQL even with --version.
+        # --no-deps skips starting it, so make the database healthy first.
+        execute("docker", "compose", "up", "-d", "--wait", "db", cwd=ws)
+        execute("docker", "compose", "run", "--rm", "--no-deps", "--entrypoint", "python3", "odoo", "-c",
+            "import odoo.release; assert odoo.release.__file__.startswith('/opt/odoo/'), odoo.release.__file__", cwd=ws)
+        # Windows-style line endings must not break the generated Odoo launcher.
+        odoo_bin = ws / "odoo/odoo-bin"
+        original = odoo_bin.read_bytes()
+        try:
+            odoo_bin.write_bytes(original.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            execute("docker", "compose", "run", "--rm", "--no-deps", "odoo", "--version", cwd=ws)
+        finally:
+            odoo_bin.write_bytes(original)
+        execute("docker", "compose", "run", "--rm", "odoo", "--", "-c", "/etc/odoo/odoo.conf", "-d", "odoo_workspace", "-i", "base", "--without-demo=all", "--stop-after-init", cwd=ws)
+        status = execute("docker", "compose", "exec", "-T", "db", "psql", "-U", "odoo", "-d", "odoo_workspace", "-tAc", "SELECT state FROM ir_module_module WHERE name='base'", cwd=ws, capture=True).strip()
+        assert status == "installed", f"Workspace Odoo did not initialize base: {status}"
+    finally:
+        subprocess.run(["docker", "compose", "logs", "--no-color", "--tail=80"], cwd=ws, check=False)
+        subprocess.run(["docker", "compose", "down", "-v", "--remove-orphans"], cwd=ws, check=False)
+    print("Docker workspace Odoo integration passed", flush=True)
+
+
+@pytest.mark.integration
+def test_real_docker_workspace_source(linux_docker):
+    """Build and run Odoo from workspace sources."""
+    run_scenario(docker_source)

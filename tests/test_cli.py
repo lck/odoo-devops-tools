@@ -6,11 +6,12 @@ import configparser
 import re
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from odoo_devops_tools import odoo_compose as odt
-from tests.common import WorkspaceTest, cli, fails, ok, run
+from tests.common import WorkspaceTest, cli, fails, ok, project, run
 
 
 class CLIContract(WorkspaceTest):
@@ -207,6 +208,8 @@ class CLIContract(WorkspaceTest):
                 self.assertEqual(base.read_bytes(), original)
                 cp.read(workspace / "odoo-project.ini", encoding="utf-8")
                 self.assertEqual(cp.get("config", "db_name"), "odoo_dev")
+                cfg = odt.load_project_config(workspace / "odoo-project.ini", log_resolved=False)
+                self.assertEqual(cfg.config["db_name"], "odoo_dev")
 
     def test_init_preserves_unrelated_files(self):
         original = self.ws / "LICENSE"
@@ -240,7 +243,7 @@ def test_project_identity_is_unique_and_stable(tmp_path, workflow):
         def identity():
             if workflow == "docker":
                 compose = (root / "compose.yaml").read_text(encoding="utf-8")
-                return re.search(r"^name: ([a-z0-9][a-z0-9_-]*)$", compose, re.M)[1]
+                return re.search(r'^name: "([a-z0-9][a-z0-9_-]*)"$', compose, re.M)[1]
             return odt.load_project_config(root / "odoo-project.ini", log_resolved=False).config["db_name"]
 
         ok(cli(workflow, "setup", cwd=project))
@@ -250,3 +253,119 @@ def test_project_identity_is_unique_and_stable(tmp_path, workflow):
         assert source.read_bytes() == original
         identities.append(first)
     assert identities[0] != identities[1]
+
+
+def test_main_does_not_mutate_argv(capsys):
+    original = sys.argv[:]
+    for workflow in ("docker", "venv"):
+        with pytest.raises(SystemExit) as exc:
+            odt.main([workflow, "setup", "--help"])
+        assert exc.value.code == 0
+        assert "setup" in capsys.readouterr().out
+        assert sys.argv == original
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+@pytest.mark.parametrize("action", ["run", "shell", "update", "test"])
+def test_runtime_ini_and_root_select_same_workspace(tmp_path, monkeypatch, workflow, action):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root, "[config]\ndb_name = demo\n")
+    monkeypatch.chdir(tmp_path)
+    builder_name = "_build_native_odoo_command" if workflow == "venv" else "_build_docker_odoo_command"
+    with patch.object(odt, builder_name, return_value=["odoo"]) as builder, \
+            patch.object(odt.subprocess, "run") as execute:
+        execute.return_value.returncode = 0
+        for args in (["workspace"], ["workspace/odoo-project.ini"], ["-r", "workspace"], ["--root", "workspace"], ["workspace", "-r", "workspace"]):
+            assert odt._run_odoo_cli(workflow, action, [*args, "-i", "base"], "odoo-compose") == 0
+            assert builder.call_args.args[-1] == ["-i", "base"]
+            assert execute.call_args.kwargs["cwd"] == root.resolve()
+        assert odt._run_odoo_cli(workflow, action, ["-r", "workspace", "--", "-r", "dbuser"], "odoo-compose") == 0
+        assert builder.call_args.args[-1] == ["-r", "dbuser"]
+        with pytest.raises(SystemExit) as exc:
+            odt._run_odoo_cli(workflow, action, ["workspace", "-r", "."], "odoo-compose")
+        assert exc.value.code == 2
+        (root / "odoo-project.ini").unlink()
+        with pytest.raises(SystemExit) as exc:
+            odt._run_odoo_cli(workflow, action, ["workspace"], "odoo-compose")
+        assert exc.value.code == 2
+        assert execute.call_count == 6
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_lifecycle_selects_positional_workspace(tmp_path, monkeypatch, workflow):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root)
+    monkeypatch.chdir(tmp_path)
+    with patch.object(odt, f"_run_{'native' if workflow == 'venv' else 'docker'}_lifecycle", return_value=0) as run:
+        for action in ("up", "down", "status"):
+            assert odt._run_lifecycle_cli(workflow, action, ["workspace"], "odoo-compose") == 0
+            assert run.call_args.args[:3] == (action, root.resolve(), root.resolve() / "odoo-project.ini")
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+def test_cli_backup_restore_and_preview_paths_use_cwd(tmp_path, target, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root, "[config]\ndb_name = demo\n")
+    monkeypatch.chdir(tmp_path)
+    args = ["-r", str(root)]
+    for kind, extension in (("db", ".dump"), ("filestore", ".tar.gz")):
+        destination = Path("backups") / ("backup" + extension)
+        with patch.object(odt, "_workspace_command", return_value=b""):
+            assert odt._run_backup_restore_cli(target, "backup-" + kind, args + [str(destination)], "odoo-compose") == 0
+            assert destination.is_file()
+            assert not (root / destination).exists()
+            assert odt._run_backup_restore_cli(target, "backup-" + kind, args, "odoo-compose") == 0
+            assert list((root / "odoo-backups").glob("*" + extension))
+        restore = "_restore_database" if kind == "db" else "_restore_filestore"
+        # A same-named workspace file must not take precedence.
+        (root / destination).parent.mkdir(exist_ok=True)
+        (root / destination).touch()
+        with patch.object(odt, restore, return_value=0) as execute:
+            assert odt._run_backup_restore_cli(target, "restore-" + kind, args + [str(destination)], "odoo-compose") == 0
+            assert execute.call_args.args[5] == destination.resolve()
+            destination.unlink()
+            assert odt._run_backup_restore_cli(target, "restore-" + kind, args + [str(destination)], "odoo-compose") == 1
+            execute.assert_called_once()
+    (root / "neutralize").mkdir()
+    (root / "neutralize/01.sql").write_text("SELECT 1;", encoding="utf-8")
+    assert odt._run_neutralize_cli(target, args + ["--dry-run", "preview"], "odoo-compose") == 0
+    assert (tmp_path / "preview/01.sql").is_file()
+    assert not (root / "preview").exists()
+    assert odt._run_neutralize_cli(target, args + ["--dry-run"], "odoo-compose") == 0
+    assert (root / ".odt-env/neutralize-preview/01.sql").is_file()
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+@pytest.mark.parametrize("repository", ["backups/restic", "local:backups/restic", "sftp:user@host:/backups"])
+def test_restic_environment_paths_use_cwd(tmp_path, target, repository, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    project(root, "[config]\ndb_name = demo\n")
+    monkeypatch.chdir(tmp_path)
+    password = tmp_path / "password.txt"
+    password.write_text("secret", encoding="utf-8")
+    monkeypatch.setenv("RESTIC_REPOSITORY", repository)
+    monkeypatch.setenv("RESTIC_PASSWORD_FILE", "password.txt")
+    monkeypatch.setenv("RESTIC_BIN", "tools/restic")
+    with patch.object(odt, "_workspace_command", return_value=b"") as run:
+        assert odt._run_backup_restore_cli(target, "restic", ["-r", str(root), "snapshots"], "odoo-compose") == 0
+    command, cwd = run.call_args.args
+    env = run.call_args.kwargs["env"]
+    expected = repository if repository.startswith("sftp:") else str((tmp_path / "backups/restic").resolve())
+    assert cwd == root.resolve()
+    assert env["RESTIC_REPOSITORY"] == expected
+    assert env["RESTIC_PASSWORD_FILE"] == str(password.resolve())
+    assert command[-1] == "snapshots"
+    if target == "venv":
+        assert command[0] == str((tmp_path / "tools/restic").resolve())
+    else:
+        assert any(str(password.resolve()) in arg for arg in command)
+        if repository.startswith("sftp:"):
+            assert f"RESTIC_REPOSITORY={expected}" in command
+        else:
+            assert any(arg.startswith(expected + ":") for arg in command)
+    assert odt.os.environ["RESTIC_REPOSITORY"] == repository
+    assert odt.os.environ["RESTIC_PASSWORD_FILE"] == "password.txt"

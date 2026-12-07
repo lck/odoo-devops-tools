@@ -88,3 +88,11 @@ def make_nested_addons(source):
     (source / "src/requirements.txt").write_text("intermediate-package==3\n", encoding="utf-8")
     (modules / "nested_module/requirements.txt").write_text("module-package==4\n", encoding="utf-8")
     return modules
+
+
+def project(tmp_path, extra=""):
+    from odoo_devops_tools import odoo_compose as odt
+
+    ini = tmp_path / "odoo-project.ini"
+    ini.write_text("[odoo]\nversion = 19.0\n" + extra, encoding="utf-8")
+    return odt.load_project_config(ini, log_resolved=False)
