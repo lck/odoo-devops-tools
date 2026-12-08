@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.28.3 (2026-12-08)
 
 ### Fixed
 
