@@ -12,6 +12,7 @@ Workspaces are defined using an INI project configuration.
 from __future__ import annotations
 
 import argparse
+import bz2
 import configparser
 import contextlib
 import ctypes
@@ -27,6 +28,7 @@ import shutil
 import signal
 import socket
 import stat
+import tarfile
 import subprocess
 import sys
 import tempfile
@@ -97,9 +99,13 @@ _DEFAULT_DOCKER_REQUIREMENTS = [
 ]
 
 _DEFAULT_DOCKER_UV_VERSION = "0.12.12"
-_DEFAULT_DOCKER_RESTIC_VERSION = "0.19.1"
+_DEFAULT_RESTIC_VERSION = "0.19.1"
 _DEFAULT_DOCKER_POSTGRES_VERSION = 16
-_DEFAULT_DOCKER_MAILPIT_VERSION = "v1.31.3"
+_DEFAULT_MAILPIT_VERSION = "v1.31.3"
+_NATIVE_TOOLS = {
+    "mailpit": ("axllent/mailpit", _DEFAULT_MAILPIT_VERSION),
+    "restic": ("restic/restic", _DEFAULT_RESTIC_VERSION),
+}
 _DEFAULT_DOCKER_MAILPIT_SMTP_PORT = 1025
 _DEFAULT_DOCKER_MAILPIT_WEBUI_PORT = 8025
 _DEFAULT_DOCKER_MAILPIT_POP3_PORT = 1110
@@ -250,6 +256,7 @@ class SetupOptions:
     create_docker_deploy_requested: bool = False
     bundle_output: Optional[Path] = None
     allow_dirty_bundle: bool = False
+    install_tools: Optional[dict[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -317,9 +324,9 @@ class DockerConfig:
     base_image: Optional[str] = None
     odoo_source: str = _DOCKER_ODOO_SOURCE_IMAGE
     postgres_version: int = _DEFAULT_DOCKER_POSTGRES_VERSION
-    restic_version: str = _DEFAULT_DOCKER_RESTIC_VERSION
+    restic_version: str = _DEFAULT_RESTIC_VERSION
     mailpit_enabled: bool = False
-    mailpit_version: str = _DEFAULT_DOCKER_MAILPIT_VERSION
+    mailpit_version: str = _DEFAULT_MAILPIT_VERSION
     mailpit_webui_port: int = _DEFAULT_DOCKER_MAILPIT_WEBUI_PORT
     restart: str = "unless-stopped"
     odoo_cpus: Optional[str] = None
@@ -353,6 +360,10 @@ class Layout:
     docker_dir: Path
     docker_local_dir: Path
     docker_deploy_dir: Path
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.root / "bin"
 
     @property
     def venv_dir(self) -> Path:
@@ -1789,13 +1800,13 @@ def _parse_docker_config(
             restic_version=(
                 _validate_docker_image_version(cp.get("docker", "restic_version"), "restic_version")
                 if cp.has_option("docker", "restic_version")
-                else _DEFAULT_DOCKER_RESTIC_VERSION
+                else _DEFAULT_RESTIC_VERSION
             ),
             mailpit_enabled=_get_ini_bool(cp, "docker", "mailpit_enabled", default=False),
             mailpit_version=(
                 _validate_docker_image_version(cp.get("docker", "mailpit_version"), "mailpit_version")
                 if cp.has_option("docker", "mailpit_version")
-                else _DEFAULT_DOCKER_MAILPIT_VERSION
+                else _DEFAULT_MAILPIT_VERSION
             ),
             mailpit_webui_port=(
                 _validate_tcp_port(cp.get("docker", "mailpit_webui_port"), "mailpit_webui_port")
@@ -4460,6 +4471,182 @@ def _prepare_setup_layout(
     return layout
 
 
+# -----------------------------
+# Native helper tools
+# -----------------------------
+
+_TOOL_VERSION_PATTERN = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
+
+
+def _parse_install_tools(values: Optional[list[str]]) -> Optional[dict[str, str]]:
+    if values is None:
+        return None
+    if not values:
+        values = list(_NATIVE_TOOLS)
+    selected = {}
+    for value in values:
+        name, sep, version = value.partition("=")
+        if name not in _NATIVE_TOOLS:
+            raise ValueError(f"Unknown tool: {name!r}; choose from {', '.join(_NATIVE_TOOLS)}")
+        if name in selected:
+            raise ValueError(f"Tool specified more than once: {name}")
+        version = version if sep else _NATIVE_TOOLS[name][1]
+        if version != "latest" and not re.fullmatch(r"v?" + _TOOL_VERSION_PATTERN, version):
+            raise ValueError(f"Invalid {name} version: {version!r}")
+        selected[name] = version if version == "latest" else version.lstrip("v")
+    return selected
+
+
+def _native_tool_platform() -> tuple[str, str]:
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64",
+            "i386": "386", "i686": "386", "x86": "386", "armv7l": "arm"}.get(machine, machine)
+    if system not in ("linux", "darwin", "windows") or arch not in ("amd64", "arm64", "386", "arm"):
+        raise ValueError(f"Unsupported tool platform: {system}/{machine}")
+    return system, arch
+
+
+def _native_tool_executable(root: Path, name: str) -> Path:
+    return Layout.from_root(root).bin_dir / (name + (".exe" if os.name == "nt" else ""))
+
+
+def _native_tool_version(name: str, executable: Path) -> Optional[str]:
+    if not executable.is_file():
+        return None
+    command = [str(executable), "version"]
+    if name == "mailpit":
+        command.append("--no-release-check")
+    _logger.info("Checking %s version: %s", name, command)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        _logger.warning("Cannot check %s version: %s", name, exc)
+        return None
+    output = (result.stdout + "\n" + result.stderr).strip()
+    _logger.info("%s version output (exit %s): %s", name, result.returncode, output or "<empty>")
+    if result.returncode != 0:
+        return None
+    # Mailpit reports os.Args[0], including the temporary installation path.
+    prefixes = (str(executable), executable.name, name) if name == "mailpit" else (name,)
+    match = re.search(r"^(?:" + "|".join(map(re.escape, prefixes)) + r")\s+v?(" + _TOOL_VERSION_PATTERN + r")(?:\s|$)",
+                      output, re.MULTILINE | re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _tool_request(url: str):
+    return urlopen(Request(url, headers={"User-Agent": f"odoo-compose/{__version__}"}), timeout=60)
+
+
+def _tool_release(repo: str, version: str) -> dict[str, Any]:
+    endpoint = "latest" if version == "latest" else f"tags/v{version}"
+    url = f"https://api.github.com/repos/{repo}/releases/{endpoint}"
+    _logger.info("Fetching tool release: %s", url)
+    with _tool_request(url) as response:
+        release = json.load(response)
+    tag = release.get("tag_name", "")
+    if (not re.fullmatch(r"v?" + _TOOL_VERSION_PATTERN, tag)
+            or (version != "latest" and tag.lstrip("v") != version)
+            or release.get("draft") or (version == "latest" and release.get("prerelease"))):
+        raise ValueError(f"Unexpected release tag for {repo}: {tag!r}")
+    _logger.info("Resolved %s release: %s", repo, tag)
+    return release
+
+
+def _tool_asset_name(name: str, version: str, system: str, arch: str) -> str:
+    if name == "restic":
+        return f"restic_{version}_{system}_{arch}" + (".zip" if system == "windows" else ".bz2")
+    return f"mailpit-{system}-{arch}" + (".zip" if system == "windows" else ".tar.gz")
+
+
+def _tool_download(url: str, destination: Path) -> None:
+    _logger.info("Downloading %s -> %s", url, destination)
+    with _tool_request(url) as response, destination.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    _logger.info("Downloaded %s (%s bytes)", destination, destination.stat().st_size)
+
+
+def _extract_tool_binary(archive: Path, destination: Path, member_name: str) -> None:
+    # Copy only the expected regular file, never extract archive paths or links.
+    if archive.name.endswith(".bz2"):
+        with bz2.open(archive, "rb") as source, destination.open("wb") as output:
+            shutil.copyfileobj(source, output)
+    elif archive.name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as source:
+            members = [m for m in source.infolist() if PurePosixPath(m.filename).name == member_name
+                       and not m.is_dir() and not stat.S_ISLNK(m.external_attr >> 16)]
+            if len(members) != 1:
+                raise ValueError(f"Expected exactly one {member_name} in {archive.name}")
+            with source.open(members[0]) as stream, destination.open("wb") as output:
+                shutil.copyfileobj(stream, output)
+    else:
+        with tarfile.open(archive, "r:gz") as source:
+            members = [m for m in source.getmembers() if PurePosixPath(m.name).name == member_name and m.isfile()]
+            if len(members) != 1:
+                raise ValueError(f"Expected exactly one {member_name} in {archive.name}")
+            with source.extractfile(members[0]) as stream, destination.open("wb") as output:
+                shutil.copyfileobj(stream, output)
+
+
+def _install_native_tools(layout: Layout, selected: dict[str, str]) -> None:
+    system, arch = _native_tool_platform()
+    _logger.info("Installing native tools for %s/%s into %s", system, arch, layout.bin_dir)
+    if layout.bin_dir.is_symlink():
+        raise ValueError(f"Tool installation directory must not be a symlink: {layout.bin_dir}")
+    layout.bin_dir.mkdir(parents=True, exist_ok=True)
+    for name, requested in selected.items():
+        repo = _NATIVE_TOOLS[name][0]
+        destination = _native_tool_executable(layout.root, name)
+        installed = _native_tool_version(name, destination)
+        _logger.info("%s: requested=%s, installed=%s, destination=%s", name, requested,
+                     installed or "not installed or unknown", destination)
+        if installed == requested:
+            _logger.info("%s %s already installed; skipping", name, installed)
+            continue
+        release = _tool_release(repo, requested)
+        version = release["tag_name"].lstrip("v")
+        if installed == version:
+            _logger.info("%s %s already installed; skipping", name, installed)
+            continue
+        asset_name = _tool_asset_name(name, version, system, arch)
+        assets = {asset["name"]: asset for asset in release["assets"]}
+        if asset_name not in assets:
+            raise ValueError(f"No {name} {version} release binary for {system}/{arch}: {asset_name}")
+        base_url = f"https://github.com/{repo}/releases/download/{release['tag_name']}"
+        with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=layout.bin_dir) as temp:
+            directory = Path(temp)
+            digest = assets[asset_name].get("digest") or ""
+            if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+                expected = digest.split(":", 1)[1].lower()
+                _logger.info("Using SHA-256 digest from GitHub release metadata: %s", expected)
+            elif name == "restic" and "SHA256SUMS" in assets:
+                sums = directory / "SHA256SUMS"
+                _tool_download(f"{base_url}/SHA256SUMS", sums)
+                match = re.search(r"^([0-9a-fA-F]{64})[ \t]+\*?" + re.escape(asset_name) + r"\r?$",
+                                  sums.read_text(encoding="utf-8"), re.MULTILINE)
+                if not match:
+                    raise ValueError(f"Missing SHA-256 checksum for {asset_name}")
+                expected = match.group(1).lower()
+            else:
+                raise ValueError(f"No SHA-256 checksum available for {asset_name}")
+            archive = directory / asset_name
+            _tool_download(f"{base_url}/{asset_name}", archive)
+            actual = _sha256_file(archive)
+            if actual != expected:
+                raise ValueError(f"SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}")
+            _logger.info("Verified SHA-256 for %s: %s", asset_name, actual)
+            candidate = directory / destination.name
+            member = asset_name.removesuffix(".zip") + ".exe" if name == "restic" and system == "windows" else destination.name
+            _logger.info("Extracting %s -> %s", archive, candidate)
+            _extract_tool_binary(archive, candidate, member)
+            candidate.chmod(0o755)
+            if _native_tool_version(name, candidate) != version:
+                raise ValueError(f"Downloaded {name} binary does not report version {version}")
+            _logger.info("Verified %s binary version: %s", name, version)
+            candidate.replace(destination)
+        _logger.info("Installed %s %s -> %s", name, version, destination)
+
+
 def _prepare_virtualenv(layout: Layout, cfg: ProjectConfig, options: SetupOptions) -> Optional[Path]:
     # Only explicit venv provisioning flags may create or recreate ROOT/venv.
     # Selecting the venv target alone only generates its configs and scripts.
@@ -4921,7 +5108,8 @@ def _sync_project_impl(
 ) -> None:
     if options.target not in ("docker", "venv"):
         raise ValueError(f"Unsupported target: {options.target!r}")
-    if options.target == "docker" and (options.create_venv or options.reuse_wheelhouse or options.bundle_output is not None):
+    if options.target == "docker" and (options.create_venv or options.reuse_wheelhouse or options.bundle_output is not None
+                                       or options.install_tools is not None):
         raise ValueError("venv provisioning and workspace bundles require odoo-compose venv")
     if options.target == "venv" and options.create_docker_deploy_requested:
         raise ValueError("--create-docker-deploy requires odoo-compose docker")
@@ -4940,6 +5128,8 @@ def _sync_project_impl(
 
     layout = _prepare_setup_layout(layout, cfg, ini_path, options, vars_overrides,
                                    ini_overrides, preserved_db_name)
+    if options.install_tools is not None:
+        _install_native_tools(layout, options.install_tools)
     venv_py = _prepare_virtualenv(layout, cfg, options)
 
     if options.target == "venv":
@@ -5012,6 +5202,7 @@ def sync_project(
         preserved_db_name: Optional[str] = None,
         source_snapshot_ready: bool = False,
         path_variables: Optional[dict[str, str]] = None,
+        install_tools: Optional[dict[str, str]] = None,
 ) -> None:
     # CLI sources are already materialized, including overrides. Applying them
     # again could rebind ${project} or ${cwd} against the effective INI.
@@ -5030,6 +5221,7 @@ def sync_project(
         create_docker_deploy_requested=create_docker_deploy_requested,
         bundle_output=bundle_output,
         allow_dirty_bundle=allow_dirty_bundle,
+        install_tools=install_tools,
     )
     root = (root_override or ini_path.parent).resolve()
     layout = Layout.from_root(root)
@@ -5112,6 +5304,7 @@ def sync_project(
             "create_docker_deploy": create_docker_deploy_requested,
             "create_bundle": str(bundle_output) if bundle_output is not None else None,
             "allow_dirty_bundle": allow_dirty_bundle,
+            "install_tools": install_tools,
         },
         "vars_overrides": _redact_mapping(original_vars_overrides or {}),
         "ini_overrides": _redact_mapping({
@@ -5925,6 +6118,10 @@ Examples:
 
     if target == "venv":
         parser.add_argument(
+            "--install-tools", nargs="*", metavar="TOOL[=VERSION]",
+            help="Install tools into ROOT/bin (Mailpit and Restic if no names are given); optionally specify a version or latest.",
+        )
+        parser.add_argument(
             "--create-venv",
             action="store_true",
             help=(
@@ -6529,18 +6726,23 @@ def _workspace_restic_environment() -> dict[str, str]:
     return env
 
 
-def _workspace_restic_command(target: str, args: list[str], env: dict[str, str]) -> list[str]:
+def _workspace_restic_executable(root: Path, env: dict[str, str]) -> str:
+    local = _native_tool_executable(root, "restic")
+    command = env.get("RESTIC_BIN") or (str(local) if local.is_file() else "restic")
+    if os.path.dirname(command) or command.startswith("~"):
+        command = str(Path(command).expanduser().resolve())
+    else:
+        found = shutil.which(command)
+        if found:
+            command = str(Path(found).resolve())
+    return command
+
+
+def _workspace_restic_command(target: str, args: list[str], env: dict[str, str], root: Path) -> list[str]:
     repository = env["RESTIC_REPOSITORY"]
     password_file = env.get("RESTIC_PASSWORD_FILE", "")
     if target == "venv":
-        command = env.get("RESTIC_BIN", "restic")
-        if os.path.dirname(command) or command.startswith("~"):
-            command = str(Path(command).expanduser().resolve())
-        else:
-            found = shutil.which(command)
-            if found:
-                command = str(Path(found).resolve())
-        return [command, *args]
+        return [_workspace_restic_executable(root, env), *args]
 
     cmd = _workspace_docker_command() + [
         "compose", "run", "--rm", "--no-deps", "-T", "--user", "0:0",
@@ -6774,18 +6976,22 @@ def _run_restic_operation(
         filestore: Union[str, Path],
         parser: argparse.ArgumentParser,
 ) -> int:
+    if target == "venv":
+        executable = _workspace_restic_executable(root, os.environ.copy())
+        _logger.info("Restic executable: %s%s", executable,
+                     "" if os.path.isabs(executable) else " (not found in PATH)")
     env = _workspace_restic_environment()
     host = env.get("RESTIC_HOST") or socket.getfqdn()
     if action == "restic":
         if not opts.restic_args:
             parser.error("RESTIC_COMMAND is required")
-        command = _workspace_restic_command(target, opts.restic_args, env)
+        command = _workspace_restic_command(target, opts.restic_args, env, root)
     elif action == "backup-filestore-restic":
         extra_tags = (["--tag", f"backup-id:{os.environ['RESTIC_BACKUP_ID']}"]
                       if os.environ.get("RESTIC_BACKUP_ID") else [])
         command = _workspace_restic_command(target, ["backup", "--host", host,
             "--tag", "odoo", "--tag", "filestore", "--tag", f"db:{db_name}",
-            *extra_tags, *opts.restic_args, str(filestore)], env)
+            *extra_tags, *opts.restic_args, str(filestore)], env, root)
     else:
         # Respect the source database name from the original backup.
         source_db = os.environ.get("RESTIC_SOURCE_DB_NAME", db_name)
@@ -6805,7 +7011,7 @@ def _run_restic_operation(
         restic_args = ["restore", f"{opts.snapshot}:{source_filestore}", "--target", path]
         if opts.snapshot == "latest":
             restic_args += ["--host", host, "--path", str(source_filestore)]
-        command = _workspace_restic_command(target, restic_args, env)
+        command = _workspace_restic_command(target, restic_args, env, root)
     _workspace_command(command, root, env=env)
     _logger.info("Restic operation completed")
     return 0
@@ -7654,7 +7860,10 @@ odoo-compose venv run
 
 Open <http://localhost:8069> and initialize or restore the development database
 as needed. Run subsequent commands from the repository root. Odoo runs in the
-foreground; press `Ctrl+C` to stop it."""
+foreground; press `Ctrl+C` to stop it.
+
+Optionally install Mailpit and Restic into `workspace/bin/` with
+`odoo-compose venv setup --install-tools`."""
         daily = """Run these commands from the repository root.
 
 Synchronize Git sources and recreate the virtualenv:
@@ -8248,6 +8457,12 @@ def _select_sync_targets(
 def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[str]) -> None:
     parser = build_parser(prog=f"{prog} setup", target=target, setup_command=True)
     args = parser.parse_args(argv)
+    try:
+        install_tools = _parse_install_tools(getattr(args, "install_tools", None))
+    except ValueError as e:
+        parser.error(str(e))
+    if install_tools is not None and getattr(args, "show_last_run", False):
+        parser.error("--install-tools cannot be combined with --show-last-run.")
 
     if bool(getattr(args, 'show_last_run', False)) and getattr(args, 'create_from_bundle', None):
         parser.error("--create-from-bundle cannot be used together with --show-last-run.")
@@ -8310,6 +8525,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             conflicting_options.append("--create-venv*")
         if clear_pip_wheel_cache:
             conflicting_options.append("--clear-pip-wheel-cache")
+        if install_tools is not None:
+            conflicting_options.append("--install-tools")
         if create_docker_deploy_requested:
             conflicting_options.append("--create-docker-deploy")
         if create_bundle_raw is not None:
@@ -8412,6 +8629,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             preserved_db_name=preserved_db_name,
             source_snapshot_ready=source_snapshot_ready,
             path_variables=path_variables,
+            install_tools=install_tools,
         )
     except Exception as e:
         _logger.error(f'{e}')

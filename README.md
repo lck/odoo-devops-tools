@@ -135,6 +135,7 @@ my-project/
 ├── odoo-project.ini           # Shared configuration (tracked)
 ├── odoo-project-local.ini     # Optional local overrides (ignored)
 ├── workspace/                 # Entirely generated, ignored
+│   ├── bin/                   # Optional native helper tools
 │   ├── docker/                # Docker artifacts
 │   ├── odoo/                  # Odoo source
 │   ├── odoo-addons/           # Addon sources
@@ -779,9 +780,11 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 
 > **Note:** To avoid losing local work, synchronization stops if a target Git repository has uncommitted changes or commits not present on the remote branch. Commit or stash your changes, or push or reconcile your unpublished commits, before syncing.
 
-**Virtualenv and bundles (Venv only)**
+**Virtualenv, tools and bundles (Venv only)**
 
 <dl class="cli-reference">
+<dt><code>--install-tools</code> <i>[TOOL[=VERSION] ...]</i></dt>
+<dd><p>Install Mailpit and Restic into <code>ROOT/bin/</code>. Without tool names, install both in their default versions. Select individual tools, specify a version or use <code>latest</code> for the latest stable release. Existing matching versions are skipped. Downloads are verified with SHA-256 before replacing binaries.</p></dd>
 <dt><code>--create-venv</code></dt>
 <dd><p>Explicitly create or recreate <code>ROOT/venv</code> and refresh the wheelhouse. Without a virtualenv-provisioning option, the environment is not recreated.</p></dd>
 <dt><code>--create-venv-from-wheelhouse</code></dt>
@@ -795,6 +798,16 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 <dt><code>--create-from-bundle</code> <i>BUNDLE</i></dt>
 <dd><p>Verify and import a bundle into an empty <code>ROOT</code> and recreate the virtualenv from its wheelhouse. Does not generate Docker artifacts and cannot be combined with <code>--create-docker-deploy</code>.</p></dd>
 </dl>
+
+Examples for native helper tools:
+
+```bash
+odoo-compose venv setup --install-tools
+odoo-compose venv setup --install-tools restic
+odoo-compose venv setup --install-tools mailpit=latest restic=0.19.1
+```
+
+Tools are downloaded from their official GitHub releases for Linux, macOS or Windows where matching verified binaries are available. Defaults match the built-in Docker versions. Mailpit is not started automatically; run it from `ROOT/bin/`. The tools are not included in workspace bundles.
 
 **Deployment (Docker only)**
 
@@ -1235,7 +1248,7 @@ odoo-compose venv restore-filestore workspace/odoo-backups/filestore.tar.gz
 
 Run Restic commands against the configured repository. Restic lets you create incremental filestore backups without storing duplicate data.
 
-Local `RESTIC_REPOSITORY` paths (including `local:` repositories) and `RESTIC_PASSWORD_FILE` are resolved relative to CWD before execution. Remote repository URLs are passed through unchanged. In the native workflow, explicit `RESTIC_BIN` paths and the `POSTGRES_BIN` directory are also relative to CWD; when unset, the corresponding tools are found through `PATH`. Forwarded Restic arguments retain their original meaning in the external process (workspace ROOT for Venv, container context for Docker).
+Local `RESTIC_REPOSITORY` paths (including `local:` repositories) and `RESTIC_PASSWORD_FILE` are resolved relative to CWD before execution. Remote repository URLs are passed through unchanged. In the native workflow, explicit `RESTIC_BIN` paths and the `POSTGRES_BIN` directory are also relative to CWD; when unset, Restic is first searched in `ROOT/bin/` and then through `PATH`; PostgreSQL tools are found through `PATH`. Forwarded Restic arguments retain their original meaning in the external process (workspace ROOT for Venv, container context for Docker).
 
 **Usage**
 

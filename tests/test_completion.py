@@ -20,6 +20,7 @@ class GeneratedCompletions(WorkspaceTest):
                 self.assertIn("init", script)
                 self.assertIn("set-system-parameters", script)
                 self.assertIn("psql", script)
+                self.assertIn("install-tools", script)
                 if shell == "fish":
                     self.assertIn("action init' -l set -r -f", script)
                     self.assertIn("action init' -l extra-var -r -f", script)
@@ -59,6 +60,10 @@ class GeneratedCompletions(WorkspaceTest):
           COMP_WORDS=(odoo-compose venv setup --cre); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --create-venv '* ]]
           [[ " ${COMPREPLY[*]} " != *' --create-docker-deploy '* ]]
+          COMP_WORDS=(odoo-compose venv setup --inst); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --install-tools '* ]]
+          COMP_WORDS=(odoo-compose docker setup --inst); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " != *' --install-tools '* ]]
           COMP_WORDS=(odoo-compose venv run -r); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' -r '* ]]
           COMP_WORDS=(odoo-compose venv setup work); COMP_CWORD=3; _odoo_compose_completion
