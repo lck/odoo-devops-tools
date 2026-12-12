@@ -8671,7 +8671,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     # --help, --version and completion should remain clean and side-effect free.
     if (argv[:1] and argv[0] in _CLI_COMMANDS_NAMES
             and not any(flag in argv[1:] for flag in ("--help", "-h", "--version"))):
-        _logger.info("Workflow: %s", target)
+        _logger.info(f"{target} {__version__}")
     if argv[:1] == ["init"]:
         raise SystemExit(_run_init_cli(target, argv[1:], prog))
     if argv[:1] and argv[0] in _LIFECYCLE_COMMANDS:
