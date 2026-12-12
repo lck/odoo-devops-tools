@@ -6628,6 +6628,7 @@ def _run_psql_cli(target: str, args: list[str], prog: str) -> int:
         cfg = load_project_config(ini, log_resolved=False, log_overrides=False,
                                   path_variables=_ini_path_variables(ini.parent, root))
         db_name = _docker_default_db_name(cfg) if target == "docker" else _native_default_db_name(cfg)
+        _logger.info("PostgreSQL database: %s", db_name)
         env = None if target == "docker" else {**os.environ, **_native_pg_env(cfg)}
         command = _workspace_db_command(
             target, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", db_name, *passthrough,

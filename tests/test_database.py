@@ -203,7 +203,7 @@ def test_system_parameters_no_database_on_empty_or_invalid_ini(tmp_path, extra):
 
 @pytest.mark.parametrize("target", ["docker", "venv"])
 @pytest.mark.parametrize("interactive", [False, True])
-def test_psql_connection_and_terminal(tmp_path, monkeypatch, target, interactive):
+def test_psql_connection_and_terminal(tmp_path, monkeypatch, target, interactive, caplog):
     project(tmp_path, "[config]\ndb_name = demo\ndb_host = localhost\ndb_port = 5433\n"
                       "db_user = testuser\ndb_password = private-db-password\ndb_sslmode = require\n")
     monkeypatch.setenv("POSTGRES_BIN", str(tmp_path / "postgres bin"))
@@ -212,7 +212,7 @@ def test_psql_connection_and_terminal(tmp_path, monkeypatch, target, interactive
     forwarded = [] if interactive else ["-v", "git_ref=feature/test", "-c", "SELECT '--root';"]
     ini = tmp_path / "odoo-project.ini"
     before = ini.read_bytes()
-    with patch.object(odt.subprocess, "run") as run:
+    with caplog.at_level("INFO"), patch.object(odt.subprocess, "run") as run:
         run.return_value.returncode = 0 if interactive else 3
         assert odt._run_psql_cli(target, [str(ini), *forwarded], "odoo-compose") == (0 if interactive else 3)
         run.assert_called_once()
@@ -232,6 +232,8 @@ def test_psql_connection_and_terminal(tmp_path, monkeypatch, target, interactive
         assert "private-db-password" not in command
         assert kwargs.keys() == {"cwd", "env", "check"}
         assert kwargs["cwd"] == tmp_path.resolve()
+    assert "PostgreSQL database: demo" in caplog.text
+    assert "private-db-password" not in caplog.text
     assert ini.read_bytes() == before
     assert not (tmp_path / "compose.yaml").exists()
 
@@ -293,3 +295,4 @@ def test_psql_cli_preserves_stdin_stdout_and_exit_status(tmp_path, monkeypatch):
     assert result.stdout == "SELECT 1;\n"
     assert "query diagnostic" in result.stderr
     assert "Loading project configuration" in result.stderr
+    assert "PostgreSQL database: demo" in result.stderr
