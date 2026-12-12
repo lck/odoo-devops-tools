@@ -5,6 +5,7 @@
 ### Added
 
 - Add `psql` for direct PostgreSQL access in both workflows.
+- Install Mailpit and Restic locally with `venv setup --install-tools`.
 
 ### Removed
 

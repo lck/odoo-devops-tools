@@ -263,3 +263,213 @@ class NativeLifecycle(WorkspaceTest):
 
 if __name__ == "__main__":
     run_scenario(native)
+
+
+@pytest.mark.parametrize("values, expected", [
+    (None, None),
+    ([], {"mailpit": odt._DEFAULT_MAILPIT_VERSION.lstrip("v"), "restic": odt._DEFAULT_RESTIC_VERSION}),
+    (["restic"], {"restic": odt._DEFAULT_RESTIC_VERSION}),
+    (["mailpit=latest", "restic=v0.19.0"], {"mailpit": "latest", "restic": "0.19.0"}),
+])
+def test_install_tools_selection(values, expected):
+    assert odt._parse_install_tools(values) == expected
+
+
+@pytest.mark.parametrize("values", [["unknown"], ["restic="], ["mailpit=../bad"], ["restic", "restic=latest"]])
+def test_install_tools_invalid_selection(values):
+    with pytest.raises(ValueError):
+        odt._parse_install_tools(values)
+
+
+def test_install_tools_setup_cli(tmp_path):
+    project(tmp_path, "[config]\ndb_name = demo\n")
+    ini = tmp_path / "odoo-project.ini"
+    args = [str(ini), "--root", str(tmp_path), "--install-tools", "restic=latest"]
+    with patch.object(odt, "_install_native_tools") as install:
+        odt._run_setup_cli("venv", args, "odoo-compose venv", args)
+        assert install.call_args.args[0].root == tmp_path.resolve()
+        assert install.call_args.args[1] == {"restic": "latest"}
+        record = json.loads(odt._provisioning_paths(odt.Layout.from_root(tmp_path), "test")[3].read_text())
+        assert record["options"]["install_tools"] == {"restic": "latest"}
+    fails(cli("docker", "setup", ini, "--install-tools"), "unrecognized arguments")
+    fails(cli("venv", "setup", ini, "--install-tools", "unknown"), "Unknown tool")
+
+
+@pytest.mark.parametrize("name,system,arch,asset", [
+    ("restic", "linux", "amd64", "restic_0.19.1_linux_amd64.bz2"),
+    ("restic", "windows", "amd64", "restic_0.19.1_windows_amd64.zip"),
+    ("mailpit", "darwin", "arm64", "mailpit-darwin-arm64.tar.gz"),
+    ("mailpit", "windows", "arm64", "mailpit-windows-arm64.zip"),
+])
+def test_tool_asset_names(name, system, arch, asset):
+    assert odt._tool_asset_name(name, "0.19.1", system, arch) == asset
+
+
+@pytest.mark.parametrize("name,system", [("restic", "linux"), ("restic", "windows"),
+                                          ("mailpit", "linux"), ("mailpit", "windows")])
+@pytest.mark.parametrize("bad_checksum", [False, True])
+def test_install_tool_download(tmp_path, monkeypatch, caplog, name, system, bad_checksum):
+    import bz2
+    import hashlib
+    import io
+    import tarfile
+    import zipfile
+
+    layout = odt.Layout.from_root(tmp_path)
+    layout.bin_dir.mkdir()
+    suffix = ".exe" if system == "windows" else ""
+    destination = layout.bin_dir / (name + suffix)
+    destination.write_bytes(b"old")
+    version = "0.19.1"
+    asset = odt._tool_asset_name(name, version, system, "amd64")
+    member = asset.removesuffix(".zip") + ".exe" if name == "restic" and system == "windows" else destination.name
+    if asset.endswith(".bz2"):
+        data = bz2.compress(b"new")
+    else:
+        buffer = io.BytesIO()
+        if asset.endswith(".zip"):
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr(member, b"new")
+                archive.writestr("../../unrelated", b"ignored")
+        else:
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                info = tarfile.TarInfo(member)
+                info.size = 3
+                archive.addfile(info, io.BytesIO(b"new"))
+        data = buffer.getvalue()
+    digest = "0" * 64 if bad_checksum else hashlib.sha256(data).hexdigest()
+    release = {"tag_name": "v" + version, "assets": [{"name": asset, "digest": "sha256:" + digest}]}
+    monkeypatch.setattr(odt, "_native_tool_platform", lambda: (system, "amd64"))
+    monkeypatch.setattr(odt, "_native_tool_executable", lambda *_: destination)
+    def version_command(command, **kwargs):
+        executable = Path(command[0])
+        expected_args = ["version", "--no-release-check"] if name == "mailpit" else ["version"]
+        assert command[1:] == expected_args
+        installed = version if executable.read_bytes() == b"new" else "0.18.0"
+        prefix = str(executable) if name == "mailpit" else name
+        return odt.subprocess.CompletedProcess(command, 0, f"{prefix} v{installed} compiled with go1.26", "")
+    monkeypatch.setattr(odt.subprocess, "run", version_command)
+    urls = []
+    def request(url):
+        urls.append(url)
+        return io.BytesIO(json.dumps(release).encode() if "api.github.com" in url else data)
+    monkeypatch.setattr(odt, "_tool_request", request)
+    with caplog.at_level("INFO", logger="odoo-compose"):
+        if bad_checksum:
+            with pytest.raises(ValueError, match="SHA-256 mismatch"):
+                odt._install_native_tools(layout, {name: "latest"})
+            assert destination.read_bytes() == b"old"
+        else:
+            odt._install_native_tools(layout, {name: "latest"})
+            assert destination.read_bytes() == b"new"
+            assert "Verified SHA-256" in caplog.text
+            assert f"Installed {name} {version}" in caplog.text
+            odt._install_native_tools(layout, {name: version})
+            assert "already installed; skipping" in caplog.text
+    assert urls[0].endswith("/releases/latest")
+    assert urls[1].endswith("/v" + version + "/" + asset)
+    assert len(urls) == 2
+    assert list(layout.bin_dir.iterdir()) == [destination]
+
+
+def test_local_restic_precedence(tmp_path, monkeypatch):
+    local = odt._native_tool_executable(tmp_path, "restic")
+    local.parent.mkdir()
+    local.touch()
+    env = {"RESTIC_REPOSITORY": "repo"}
+    assert odt._workspace_restic_command("venv", ["snapshots"], env, tmp_path)[0] == str(local.resolve())
+    custom = tmp_path / "custom-restic"
+    assert odt._workspace_restic_command("venv", [], {**env, "RESTIC_BIN": str(custom)}, tmp_path)[0] == str(custom.resolve())
+    local.unlink()
+    monkeypatch.setattr(odt.shutil, "which", lambda _: str(custom))
+    assert odt._workspace_restic_command("venv", [], env, tmp_path)[0] == str(custom.resolve())
+
+
+@pytest.mark.parametrize("source", ["local", "override", "path", "missing"])
+def test_restic_logs_executable_before_repository_validation(tmp_path, monkeypatch, caplog, source):
+    project(tmp_path, "[config]\ndb_name = demo\n")
+    monkeypatch.delenv("RESTIC_REPOSITORY", raising=False)
+    monkeypatch.delenv("RESTIC_BIN", raising=False)
+    local = odt._native_tool_executable(tmp_path, "restic")
+    custom = tmp_path / "custom-restic"
+    if source in ("local", "override"):
+        local.parent.mkdir()
+        local.touch()
+    if source == "override":
+        monkeypatch.setenv("RESTIC_BIN", str(custom))
+    monkeypatch.setattr(odt.shutil, "which", lambda _: str(custom) if source == "path" else None)
+    expected = (str(local.resolve()) if source == "local" else
+                "restic (not found in PATH)" if source == "missing" else str(custom.resolve()))
+    with caplog.at_level("INFO"), patch.object(odt, "_workspace_command") as run:
+        assert odt._run_backup_restore_cli("venv", "restic", ["-r", str(tmp_path), "version"], "odoo-compose") == 1
+    run.assert_not_called()
+    assert f"Restic executable: {expected}" in caplog.messages
+    assert caplog.messages.index(f"Restic executable: {expected}") < caplog.messages.index("RESTIC_REPOSITORY is not set")
+
+
+@pytest.mark.parametrize("name,output,expected", [
+    ("restic", "restic 0.19.1 compiled with go1.26 on linux/amd64", "0.19.1"),
+    ("mailpit", "mailpit v1.31.3 compiled with go1.26 on linux/amd64", "1.31.3"),
+    ("mailpit", "mailpit v1.31.30 compiled with go1.26", "1.31.30"),
+    ("mailpit", "{executable} v1.35.0 compiled with go1.26 on linux/amd64", "1.35.0"),
+    ("mailpit.exe", "{executable} v1.35.0 compiled with go1.26 on windows/amd64", "1.35.0"),
+    ("mailpit", "{executable} dev compiled with go1.26", None),
+    ("restic", "unexpected output", None),
+])
+def test_native_tool_version(tmp_path, name, output, expected):
+    from subprocess import CompletedProcess
+    directory = tmp_path / "path with spaces"
+    directory.mkdir()
+    executable = directory / name
+    executable.touch()
+    tool = name.removesuffix(".exe")
+    with patch.object(odt.subprocess, "run", return_value=CompletedProcess([], 0, output.format(executable=executable), "")) as run:
+        assert odt._native_tool_version(tool, executable) == expected
+        assert run.call_args.args[0] == [str(executable), "version"] + (["--no-release-check"] if tool == "mailpit" else [])
+
+
+def test_native_tool_version_failed_command(tmp_path, caplog):
+    from subprocess import CompletedProcess
+    executable = tmp_path / "mailpit"
+    executable.touch()
+    with caplog.at_level("INFO", logger="odoo-compose"):
+        with patch.object(odt.subprocess, "run", return_value=CompletedProcess([], 1, "mailpit v1.35.0", "command failed")):
+            assert odt._native_tool_version("mailpit", executable) is None
+    assert "command failed" in caplog.text
+    assert "exit 1" in caplog.text
+
+
+def test_install_restic_with_checksum_file(tmp_path, monkeypatch):
+    import bz2
+    import hashlib
+    import io
+
+    layout = odt.Layout.from_root(tmp_path)
+    destination = layout.bin_dir / "restic"
+    monkeypatch.setattr(odt, "_native_tool_platform", lambda: ("linux", "amd64"))
+    monkeypatch.setattr(odt, "_native_tool_executable", lambda *_: destination)
+    monkeypatch.setattr(odt, "_native_tool_version", lambda name, path: "0.18.0" if path.is_file() else None)
+    asset = "restic_0.18.0_linux_amd64.bz2"
+    data = bz2.compress(b"binary")
+    sums = f"{hashlib.sha256(data).hexdigest()}  {asset}\n".encode()
+    release = {"tag_name": "v0.18.0", "assets": [{"name": asset}, {"name": "SHA256SUMS"}]}
+    urls = []
+    def request(url):
+        urls.append(url)
+        return io.BytesIO(json.dumps(release).encode() if "api.github.com" in url else sums if url.endswith("SHA256SUMS") else data)
+    monkeypatch.setattr(odt, "_tool_request", request)
+    odt._install_native_tools(layout, {"restic": "0.18.0"})
+    assert urls[0].endswith("/releases/tags/v0.18.0")
+    assert urls[1].endswith("/SHA256SUMS")
+    assert destination.read_bytes() == b"binary"
+
+
+def test_install_tool_rejects_unverified_release(tmp_path, monkeypatch):
+    layout = odt.Layout.from_root(tmp_path)
+    monkeypatch.setattr(odt, "_native_tool_platform", lambda: ("linux", "amd64"))
+    monkeypatch.setattr(odt, "_tool_release", lambda *_: {"tag_name": "v1.31.3", "assets": [{"name": "mailpit-linux-amd64.tar.gz"}]})
+    with patch.object(odt, "_tool_download") as download:
+        with pytest.raises(ValueError, match="No SHA-256 checksum"):
+            odt._install_native_tools(layout, {"mailpit": "1.31.3"})
+        download.assert_not_called()
+    assert not list(layout.bin_dir.iterdir())
