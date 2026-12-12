@@ -101,7 +101,6 @@ class CLIContract(WorkspaceTest):
                 self.assertEqual("db_host = 127.0.0.1" in ini, workflow == "venv")
                 readme = (project / "README.md").read_text(encoding="utf-8")
                 self.assertTrue(readme.startswith("# Odoo Project\n"))
-                self.assertNotIn("in its README", readme)
                 self.assertIn("18.0", readme)
                 self.assertIn(f"odoo-compose {workflow} test --test-tags /my_module", readme)
                 self.assertIn("odoo-compose venv run" if workflow == "venv" else
@@ -305,7 +304,7 @@ def test_lifecycle_selects_positional_workspace(tmp_path, monkeypatch, workflow)
 
 
 @pytest.mark.parametrize("target", ["docker", "venv"])
-def test_cli_backup_restore_and_preview_paths_use_cwd(tmp_path, target, monkeypatch):
+def test_cli_backup_restore_paths_use_cwd(tmp_path, target, monkeypatch):
     root = tmp_path / "workspace"
     root.mkdir()
     project(root, "[config]\ndb_name = demo\n")
@@ -329,13 +328,6 @@ def test_cli_backup_restore_and_preview_paths_use_cwd(tmp_path, target, monkeypa
             destination.unlink()
             assert odt._run_backup_restore_cli(target, "restore-" + kind, args + [str(destination)], "odoo-compose") == 1
             execute.assert_called_once()
-    (root / "neutralize").mkdir()
-    (root / "neutralize/01.sql").write_text("SELECT 1;", encoding="utf-8")
-    assert odt._run_neutralize_cli(target, args + ["--dry-run", "preview"], "odoo-compose") == 0
-    assert (tmp_path / "preview/01.sql").is_file()
-    assert not (root / "preview").exists()
-    assert odt._run_neutralize_cli(target, args + ["--dry-run"], "odoo-compose") == 0
-    assert (root / ".odt-env/neutralize-preview/01.sql").is_file()
 
 
 @pytest.mark.parametrize("target", ["docker", "venv"])

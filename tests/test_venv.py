@@ -142,7 +142,7 @@ def native(root: Path):
     e2e_cli("venv", "restore-filestore", filestore, cwd=ws, expect_failure=True)
     e2e_cli("venv", "restore-filestore", "--force", filestore, cwd=ws)
     assert (ws / "odoo-data/filestore/odoo_restore/ci-marker").read_text() == "filestore-ci"
-    e2e_cli("venv", "neutralize", "--dry-run", cwd=ws)
+    e2e_cli("venv", "neutralize", cwd=ws)
     # Round-trip through the actual Restic backend on Linux.
     if shutil.which("restic"):
         restic_env = {"RESTIC_REPOSITORY": str(root / "restic"), "RESTIC_PASSWORD": "ci-test-password", "RESTIC_HOST": "odoo-compose-ci"}

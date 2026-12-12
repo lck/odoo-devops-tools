@@ -53,7 +53,6 @@ _COMPLETION_PATH_OPTIONS = {
     "-r": "directory",
     "--create-from-bundle": "file",
     "--create-bundle": "file",
-    "--dry-run": "directory",
     "-i": "file",
     "--include": "file",
 }
@@ -6234,13 +6233,9 @@ def _run_neutralize_command(
 def _build_neutralize_parser(prog: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f"{prog} neutralize",
-        description="Neutralize an existing workspace database or preview interpolated workspace SQL.",
+        description="Neutralize an existing workspace database.",
     )
     _add_workspace_arguments(parser)
-    parser.add_argument(
-        "--dry-run", nargs="?", const="", default=None, metavar="OUTPUT_DIR",
-        help="Only save interpolated custom SQL; explicit OUTPUT_DIR is relative to the current directory; default: ROOT/.odt-env/neutralize-preview.",
-    )
     return parser
 
 
@@ -6279,38 +6274,6 @@ def _run_neutralize_cli(target: str, args: list[str], prog: str) -> int:
             (path, _render_neutralize_sql(path.read_text(encoding="utf-8"), cp))
             for path in sql_files if path.is_file()
         ]
-
-        if opts.dry_run is not None:
-            directory = (Path(opts.dry_run).expanduser() if opts.dry_run
-                         else root / ".odt-env/neutralize-preview").resolve()
-            # Preserve the old preview names for one directory. For multiple
-            # directories, number files in execution order to avoid collisions.
-            width = max(4, len(str(len(sql_contents))))
-            previews = [
-                (directory / (f"{index:0{width}d}-{source.name}" if len(directories) > 1 else source.name), sql)
-                for index, (source, sql) in enumerate(sql_contents, 1)
-            ]
-            source_paths = {source.resolve() for source, _ in sql_contents}
-            if directory in {path.resolve() for path in directories} or any(
-                destination.resolve() in source_paths for destination, _ in previews
-            ):
-                raise _NeutralizeSqlError("preview directory cannot overwrite source SQL")
-            # Preview may contain secrets: create files atomically with mode 0600.
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            for destination, sql in previews:
-                temp_path = None
-                try:
-                    fd, name = tempfile.mkstemp(prefix=".neutralize-", dir=directory)
-                    temp_path = Path(name)
-                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-                        stream.write(sql)
-                    os.replace(temp_path, destination)
-                finally:
-                    if temp_path is not None:
-                        temp_path.unlink(missing_ok=True)
-                _logger.info("Prepared neutralization SQL: %s", destination.name)
-            _logger.info("SQL preview saved to: %s", directory)
-            return 0
 
         if target == "docker":
             docker_name = "docker.exe" if os.name == "nt" else "docker"
@@ -6427,8 +6390,7 @@ def _workspace_postgres_command(program: str) -> str:
 
 def _workspace_db_command(target: str, program: str, *args: str) -> list[str]:
     if target == "docker":
-        return (_workspace_docker_command() + ["compose", "exec", "-T", "db", program,
-                "-U", "odoo", *args])
+        return (_workspace_docker_command() + ["compose", "exec", "-T", "db", program, "-U", "odoo", *args])
     return [_workspace_postgres_command(program), *args]
 
 
@@ -7319,7 +7281,7 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         '    esac',
         '    case "$prev" in',
         '        -r|--root) mapfile -t COMPREPLY < <(compgen -d -- "$cur"); compopt -o filenames 2>/dev/null || true; return ;;',
-        '        --create-bundle|--dry-run)',
+        '        --create-bundle)',
         '            if [[ "$cur" != -* ]]; then',
         '                mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
         '                compopt -o filenames 2>/dev/null || true; return',
@@ -7411,7 +7373,7 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '    esac',
         '    case "${words[CURRENT-1]}" in',
         '        -r|--root) _files -/; return ;;',
-        '        --create-bundle|--dry-run) [[ "$PREFIX" != -* ]] && _files && return ;;',
+        '        --create-bundle) [[ "$PREFIX" != -* ]] && _files && return ;;',
         '        --create-from-bundle|-i|--include) _files; return ;;',
         '        -e|--extra-var|-S|--set) return ;;',
         '    esac',
@@ -7476,7 +7438,7 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
                     continue
                 kind = _COMPLETION_PATH_OPTIONS.get(opt)
                 if kind == 'directory':
-                    extra = " -a '(__fish_complete_directories)'" if opt == '--dry-run' else " -r -a '(__fish_complete_directories)'"
+                    extra = " -r -a '(__fish_complete_directories)'"
                 elif kind == 'file':
                     extra = ' -F' if opt == '--create-bundle' else ' -r -F'
                 elif opt in ('--set', '-S', '--extra-var', '-e'):
@@ -7525,7 +7487,7 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        $candidates = $shells',
         '    } elseif ($previous -in @("-r", "--root")) {',
         '        $pathType = "directory"',
-        '    } elseif ($previous -in @("--create-bundle", "--dry-run") -and -not $wordToComplete.StartsWith("-")) {',
+        '    } elseif ($previous -eq "--create-bundle" -and -not $wordToComplete.StartsWith("-")) {',
         '        $pathType = "file"',
         '    } elseif ($previous -in @("--create-from-bundle", "-i", "--include")) {',
         '        $pathType = "file"',
@@ -7877,7 +7839,7 @@ empty; no project-specific SQL is executed by default. The CLI still runs
 its standard Odoo neutralization when requested. To use different or multiple
 script directories, set `[neutralize] paths` in the project INI.
 
-Use `odoo-compose {target} neutralize --dry-run` to preview custom SQL before applying it.
+Run `odoo-compose {target} neutralize` to apply neutralization.
 Only neutralize a development or test database, never the production database.
 
 ## Workspace data

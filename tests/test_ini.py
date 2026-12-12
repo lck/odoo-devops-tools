@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import threading
+from unittest.mock import patch
 
 import pytest
 
@@ -95,6 +96,27 @@ class IniConfiguration(WorkspaceTest):
 
 class IniSourceTests(WorkspaceTest):
 
+    def neutralize(self, workflow, workspace, *args, cwd):
+        # Exercise workspace routing and SQL rendering without a real database.
+        layout = odt.Layout.from_root(workspace)
+        cfg = odt.load_project_config(layout.project_ini, log_resolved=False)
+        db_name = odt._docker_default_db_name(cfg) if workflow == "docker" else odt._native_default_db_name(cfg)
+        if workflow == "venv":
+            for path in (odt._venv_executable(layout.venv_dir), layout.odoo_dir / "odoo-bin"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+        previous = Path.cwd()
+        try:
+            os.chdir(cwd)
+            with patch.object(odt.subprocess, "run") as run, patch.object(odt, "_run_neutralize_command") as execute:
+                run.return_value.returncode = 0
+                run.return_value.stdout = (db_name + "\n").encode()
+                self.assertEqual(odt._run_neutralize_cli(workflow, [str(arg) for arg in args], "odoo-compose"), 0)
+                self.assertEqual(run.call_args.kwargs["cwd"], workspace.resolve())
+                return [call.kwargs["input_sql"] for call in execute.call_args_list[1:]]
+        finally:
+            os.chdir(previous)
+
     def test_declared_workspace_root_and_effective_runtime_configuration(self):
         for workflow in ("docker", "venv"):
             with self.subTest(workflow=workflow):
@@ -110,7 +132,7 @@ class IniSourceTests(WorkspaceTest):
                 (scripts / "01.sql").write_text("SELECT ${vars:label};", encoding="utf-8")
                 workspace = project / "work"
                 effective = workspace / "odoo-project.ini"
-                fails(cli(workflow, "neutralize", "--dry-run", cwd=project), "workspace ROOT does not exist")
+                fails(cli(workflow, "neutralize", cwd=project), "workspace ROOT does not exist")
                 self.assertFalse(workspace.exists())
                 output = ok(cli(workflow, "setup", "-i", local.name, cwd=project))
                 self.assertIn(f"Workspace ROOT: {workspace.resolve()} (from [workspace] root)", output)
@@ -121,10 +143,8 @@ class IniSourceTests(WorkspaceTest):
                 with effective.open("a", encoding="utf-8") as f:
                     f.write("\n[workspace]\nroot = wrong-again\n")
                 for args in ((), (source,), (workspace,), ("-r", workspace)):
-                    output = ok(cli(workflow, "neutralize", *args, "--dry-run", cwd=project))
-                    self.assertIn(str(workspace.resolve()), output)
-                    preview = workspace / ".odt-env/neutralize-preview/01.sql"
-                    self.assertEqual(preview.read_text(encoding="utf-8"), "SELECT E'local';")
+                    self.assertEqual(self.neutralize(workflow, workspace, *args, cwd=project),
+                                     ["SELECT E'local';"])
                 self.assertFalse((workspace / "wrong-again").exists())
                 self.assertTrue((workspace / ".odt-env/last-provisioning.json").is_file())
                 ok(cli(workflow, "setup", "--show-last-run", cwd=project))
@@ -132,9 +152,10 @@ class IniSourceTests(WorkspaceTest):
                 ok(cli(workflow, "setup", source, "-r", other, "-i", local, cwd=self.root))
                 self.assertTrue((other / "odoo-project.ini").is_file())
                 self.assertNotIn("[workspace]", (other / "odoo-project.ini").read_text(encoding="utf-8"))
-                ok(cli(workflow, "neutralize", source, "-r", other, "--dry-run", cwd=self.root))
+                self.assertEqual(self.neutralize(workflow, other, source, "-r", other, cwd=self.root),
+                                 ["SELECT E'local';"])
                 self.assertEqual(source.read_bytes(), original)
-                fails(cli(workflow, "neutralize", workspace, "-r", other, "--dry-run"), "must refer to the same directory")
+                fails(cli(workflow, "neutralize", workspace, "-r", other), "must refer to the same directory")
                 ok(cli(workflow, "setup", workspace, cwd=project))
                 self.assertIn("label = local", effective.read_text(encoding="utf-8"))
                 ok(cli(workflow, "setup", cwd=project))
@@ -183,10 +204,8 @@ class IniSourceTests(WorkspaceTest):
                 self.assertEqual(os.path.normpath(cp.get("config", "data_dir")), str((workspace / "data").resolve()))
                 self.assertFalse(cp.has_section("workspace"))
                 self.assertEqual(source.read_bytes(), original)
-                ok(cli(workflow, "neutralize", workspace, "--dry-run", cwd=self.root))
-                preview = workspace / ".odt-env/neutralize-preview/01.sql"
-                self.assertEqual(preview.read_text(encoding="utf-8"),
-                                 "SELECT " + odt._neutralize_sql_literal(str(project.resolve())) + ";")
+                self.assertEqual(self.neutralize(workflow, workspace, workspace, cwd=self.root),
+                                 ["SELECT " + odt._neutralize_sql_literal(str(project.resolve())) + ";"])
                 before = effective.read_bytes()
                 ok(cli(workflow, "setup", workspace, cwd=self.root))
                 self.assertEqual(before, effective.read_bytes())

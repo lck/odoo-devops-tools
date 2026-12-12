@@ -248,10 +248,11 @@ class DockerActions(WorkspaceTest):
         self.assertEqual(self.log.read_text() if self.log.exists() else "", before)
 
 
-    def test_neutralize_preview_requires_no_container(self):
-        output = ok(self.run_cli("neutralize", "--dry-run"))
-        self.assertIn("SQL preview", output)
-        self.assertTrue((self.ws / ".odt-env/neutralize-preview").is_dir())
+    def test_neutralize_runs_against_configured_database(self):
+        self.env["ODT_MOCK_DB_EXISTS"] = "1"
+        output = ok(self.run_cli("neutralize"))
+        self.assertIn("Database neutralization completed: direct_test", output)
+        self.assertIn("neutralize -c /etc/odoo/odoo.conf -d direct_test", self.log.read_text())
 
 
     def test_restore_database_requires_force_for_existing_database(self):
@@ -459,7 +460,7 @@ def test_runtime_commands_reject_project_name_mismatch(tmp_path, caplog):
     original = (ini.read_bytes(), compose.read_bytes())
     commands = [
         ("down",), ("status",), ("run",), ("shell",), ("update",), ("test",),
-        ("neutralize",), ("neutralize", "--dry-run"), ("set-system-parameters",),
+        ("neutralize",), ("set-system-parameters",),
         ("backup-db",), ("restore-db", "backup.dump"),
         ("backup-filestore",), ("restore-filestore", "backup.tar.gz"),
         ("backup-filestore-restic",), ("restore-filestore-restic",), ("restic", "snapshots"),

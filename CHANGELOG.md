@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- Remove the `--dry-run` option from `neutralize`.
+
 ## 1.28.3 (2026-12-08)
 
 ### Fixed

@@ -1327,8 +1327,8 @@ For **Odoo 13.0–15.0**, it uses compatibility neutralization of scheduled acti
 **Usage**
 
 ```text
-odoo-compose docker neutralize [ROOT|INI] [-r ROOT] [--dry-run [OUTPUT_DIR]]
-odoo-compose venv neutralize [ROOT|INI] [-r ROOT] [--dry-run [OUTPUT_DIR]]
+odoo-compose docker neutralize [ROOT|INI] [-r ROOT]
+odoo-compose venv neutralize [ROOT|INI] [-r ROOT]
 ```
 
 **Arguments**
@@ -1343,8 +1343,6 @@ odoo-compose venv neutralize [ROOT|INI] [-r ROOT] [--dry-run [OUTPUT_DIR]]
 <dl class="cli-reference">
 <dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Override workspace selection.</p></dd>
-<dt><code>--dry-run</code> <i>[OUTPUT_DIR]</i></dt>
-<dd><p>Preview interpolated custom SQL without connecting to Odoo, Docker or PostgreSQL; explicit relative output paths use the current directory (default: <code>ROOT/.odt-env/neutralize-preview/</code>).</p></dd>
 </dl>
 
 **Examples**
@@ -1352,10 +1350,6 @@ odoo-compose venv neutralize [ROOT|INI] [-r ROOT] [--dry-run [OUTPUT_DIR]]
 ```bash
 odoo-compose docker neutralize
 odoo-compose venv neutralize
-
-# Preview without connecting to the database:
-odoo-compose venv neutralize --dry-run
-odoo-compose venv neutralize --dry-run preview-sql
 ```
 
 #### Workspace neutralization scripts
@@ -1379,8 +1373,6 @@ paths =
 ```
 
 The command processes directories in the listed order and runs SQL files in filename order within each directory, without searching subdirectories. All explicitly configured directories must exist before neutralization starts. If `paths` is omitted and `ROOT/neutralize/` does not exist, or `paths` is explicitly empty, only standard/legacy neutralization runs. Execution stops at the first SQL error.
-
-With multiple directories, `--dry-run` adds sequence numbers to preview filenames so you can see the execution order and avoid overwriting files with matching names. Use an empty output directory for a fresh preview.
 
 Neutralization scripts accept `${section:option}` references to the effective configuration (`workspace/odoo-project.ini` in the recommended layout), including `[vars]` references.
 Each reference is inserted as a **quoted PostgreSQL text literal**—do **not** surround it with SQL quotes.
@@ -1674,7 +1666,7 @@ paths =
     ${project}/neutralize/testing
 ```
 
-See the [neutralize command](#neutralize) for execution and preview behavior.
+See the [neutralize command](#neutralize) for execution behavior.
 
 ### `[config]`
 
