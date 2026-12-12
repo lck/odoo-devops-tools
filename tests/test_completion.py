@@ -19,6 +19,7 @@ class GeneratedCompletions(WorkspaceTest):
                 self.assertIn("setup", script)
                 self.assertIn("init", script)
                 self.assertIn("set-system-parameters", script)
+                self.assertIn("psql", script)
                 if shell == "fish":
                     self.assertIn("action init' -l set -r -f", script)
                     self.assertIn("action init' -l extra-var -r -f", script)

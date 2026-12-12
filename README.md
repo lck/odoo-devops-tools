@@ -658,6 +658,8 @@ Use `odoo-compose <docker|venv> <command> --help` for command-specific help. Run
 <dd><p>Run Odoo with additional arguments.</p></dd>
 <dt><a href="#shell"><code>shell</code></a></dt>
 <dd><p>Open an Odoo shell.</p></dd>
+<dt><a href="#psql"><code>psql</code></a></dt>
+<dd><p>Open a PostgreSQL shell or execute SQL.</p></dd>
 <dt><a href="#update"><code>update</code></a></dt>
 <dd><p>Update installed Odoo modules.</p></dd>
 <dt><a href="#test"><code>test</code></a></dt>
@@ -977,6 +979,43 @@ odoo-compose venv shell [ROOT|INI] [-r ROOT] [ODOO_ARGS...]
 <dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Override workspace selection.</p></dd>
 </dl>
+
+### `psql`
+
+Open PostgreSQL using the workspace database connection. Docker uses the running `db` service; Venv uses the local PostgreSQL client. Odoo does not need to be running.
+
+**Usage**
+
+```text
+odoo-compose docker psql [ROOT|INI] [-r ROOT] [PSQL_ARGS...]
+odoo-compose venv psql [ROOT|INI] [-r ROOT] [PSQL_ARGS...]
+```
+
+**Arguments**
+
+<dl class="cli-reference">
+<dt><code>ROOT|INI</code></dt>
+<dd><p>Optional workspace directory or local project INI.</p></dd>
+<dt><code>PSQL_ARGS...</code></dt>
+<dd><p>Arguments forwarded to psql after workspace options (use <code>--</code> if needed).</p></dd>
+</dl>
+
+**Options**
+
+<dl class="cli-reference">
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Override workspace selection.</p></dd>
+</dl>
+
+**Examples**
+
+```bash
+odoo-compose docker psql
+odoo-compose venv psql -c "SELECT NOW();"
+odoo-compose docker psql < script.sql
+```
+
+Both workflows use `-X` and `ON_ERROR_STOP=1` by default and return the psql exit status. SQL output goes to stdout, diagnostic messages to stderr. Use stdin for local SQL files in the Docker workflow. Additional psql arguments can override the connection defaults.
 
 ### `update`
 

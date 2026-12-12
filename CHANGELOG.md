@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Add `psql` for direct PostgreSQL access in both workflows.
+
 ### Removed
 
 - Remove the `--dry-run` option from `neutralize`.

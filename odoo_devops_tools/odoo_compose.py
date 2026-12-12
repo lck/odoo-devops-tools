@@ -217,6 +217,7 @@ _CLI_COMMANDS = (
     ("status", "Show the Odoo runtime status"),
     ("run", "Run Odoo"),
     ("shell", "Open an Odoo shell"),
+    ("psql", "Open a PostgreSQL shell or execute SQL"),
     ("update", "Update installed Odoo modules"),
     ("test", "Run Odoo tests"),
     ("neutralize", "Neutralize the workspace database"),
@@ -6388,10 +6389,60 @@ def _workspace_postgres_command(program: str) -> str:
     return str(Path(bin_dir).expanduser().resolve() / executable) if bin_dir else executable
 
 
-def _workspace_db_command(target: str, program: str, *args: str) -> list[str]:
+def _workspace_db_command(target: str, program: str, *args: str, tty: bool = False) -> list[str]:
     if target == "docker":
-        return (_workspace_docker_command() + ["compose", "exec", "-T", "db", program, "-U", "odoo", *args])
+        return (_workspace_docker_command() + ["compose", "exec"] + ([] if tty else ["-T"])
+                + ["db", program, "-U", "odoo", *args])
     return [_workspace_postgres_command(program), *args]
+
+
+def _build_psql_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} psql", description="Run psql against the workspace database.",
+        usage="%(prog)s [ROOT|INI] [-r ROOT] [PSQL_ARGS...]",
+        epilog="Specify workspace options first. Remaining arguments are forwarded to psql (optional -- separator).",
+        allow_abbrev=False,
+    )
+    _add_workspace_arguments(parser)
+    return parser
+
+
+def _run_psql_cli(target: str, args: list[str], prog: str) -> int:
+    parser = _build_psql_parser(prog)
+    # Parse only workspace options, preserving psql arguments and their values verbatim.
+    end = 1 if args and not args[0].startswith("-") else 0
+    while end < len(args):
+        arg = args[end]
+        if arg in ("-r", "--root"):
+            end += 2
+        elif arg.startswith("--root=") or arg.startswith("-r"):
+            end += 1
+        elif arg in ("-h", "--help"):
+            end += 1
+            break
+        else:
+            break
+    opts = parser.parse_args(args[:end])
+    passthrough = args[end:]
+    if passthrough[:1] == ["--"]:
+        passthrough = passthrough[1:]
+    root, ini = _existing_workspace(parser, opts, target)
+    try:
+        cfg = load_project_config(ini, log_resolved=False, log_overrides=False,
+                                  path_variables=_ini_path_variables(ini.parent, root))
+        db_name = _docker_default_db_name(cfg) if target == "docker" else _native_default_db_name(cfg)
+        env = None if target == "docker" else {**os.environ, **_native_pg_env(cfg)}
+        command = _workspace_db_command(
+            target, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", db_name, *passthrough,
+            tty=sys.stdin.isatty() and sys.stdout.isatty(),
+        )
+        # Inherit stdin/stdout/stderr for interactive use, pipelines and CI.
+        return subprocess.run(command, cwd=root, env=env, check=False).returncode
+    except Exception as exc:
+        _logger.error("Could not run psql: %s", exc)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 def _workspace_db_exists(target: str, root: Path, env: Optional[dict[str, str]], db_name: str) -> bool:
@@ -7567,6 +7618,7 @@ def _run_completion_cli(args: list[str]) -> int:
                for name in _LIFECYCLE_COMMANDS},
             **{name: _build_odoo_parser(name, workflow_prog)
                for name in _ODOO_COMMANDS},
+            "psql": _build_psql_parser(workflow_prog),
             "neutralize": _build_neutralize_parser(workflow_prog),
             "set-system-parameters": _build_set_system_parameters_parser(workflow_prog),
             **{name: _build_backup_restore_parser(name, workflow_prog)
@@ -7759,6 +7811,12 @@ Open the Odoo shell:
 
 ```bash
 odoo-compose {target} shell
+```
+
+Open a PostgreSQL shell:
+
+```bash
+odoo-compose {target} psql
 ```
 
 Update installed modules:
@@ -8385,22 +8443,24 @@ def main(argv: Optional[list[str]] = None) -> None:
     original_argv = [sys.argv[0], *argv]
     argv = argv[1:]
 
-    # Standard logging to stdout only.
+    # Keep psql stdout clean for SQL results; other commands retain their existing logging.
     logging.basicConfig(
         level=logging.INFO,
-        stream=sys.stdout,
+        stream=sys.stderr if argv[:1] == ["psql"] else sys.stdout,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     # --help, --version and completion should remain clean and side-effect free.
     if (argv[:1] and argv[0] in _CLI_COMMANDS_NAMES
             and not any(flag in argv[1:] for flag in ("--help", "-h", "--version"))):
-        _logger.info("Workflow: %s (explicit)", target)
+        _logger.info("Workflow: %s", target)
     if argv[:1] == ["init"]:
         raise SystemExit(_run_init_cli(target, argv[1:], prog))
     if argv[:1] and argv[0] in _LIFECYCLE_COMMANDS:
         raise SystemExit(_run_lifecycle_cli(target, argv[0], argv[1:], prog))
     if argv[:1] and argv[0] in _ODOO_COMMANDS:
         raise SystemExit(_run_odoo_cli(target, argv[0], argv[1:], prog))
+    if argv[:1] == ["psql"]:
+        raise SystemExit(_run_psql_cli(target, argv[1:], prog))
     if argv[:1] == ["neutralize"]:
         raise SystemExit(_run_neutralize_cli(target, argv[1:], prog))
     if argv[:1] == ["set-system-parameters"]:

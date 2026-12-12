@@ -17,7 +17,7 @@ from tests.common import WorkspaceTest, cli, fails, ok, project, run
 class CLIContract(WorkspaceTest):
 
     def test_workflow_is_mandatory(self):
-        for command in ("init", "setup", "up", "down", "status", "run", "update", "backup-db", "set-system-parameters"):
+        for command in ("init", "setup", "up", "down", "status", "run", "update", "backup-db", "set-system-parameters", "psql"):
             with self.subTest(command=command):
                 fails(cli(command), "Missing workflow")
         self.assertIn("Workflows", ok(cli("--help")))
@@ -42,7 +42,7 @@ class CLIContract(WorkspaceTest):
     def test_workspace_argument_help_is_consistent(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         for workflow in ("docker", "venv"):
-            for action in ("setup", "up", "down", "status", "run", "shell", "update", "test", "neutralize", "set-system-parameters",
+            for action in ("setup", "up", "down", "status", "run", "shell", "psql", "update", "test", "neutralize", "set-system-parameters",
                            "backup-db", "restore-db", "backup-filestore", "restore-filestore", "restic",
                            "backup-filestore-restic", "restore-filestore-restic"):
                 with self.subTest(workflow=workflow, action=action):
@@ -51,7 +51,7 @@ class CLIContract(WorkspaceTest):
                     self.assertIn("[workspace] root", " ".join(help_text.split()))
                     section = readme.split(f"### `{action}`\n", 1)[1].split("\n### ", 1)[0]
                     self.assertIn("<code>--root</code>", section)
-                    if action in ("setup", "up", "down", "status", "run", "shell", "update", "test", "neutralize", "set-system-parameters"):
+                    if action in ("setup", "up", "down", "status", "run", "shell", "psql", "update", "test", "neutralize", "set-system-parameters"):
                         self.assertIn("[ROOT|INI]", help_text)
                         self.assertIn("<dt><code>ROOT|INI</code></dt>", section)
                     else:

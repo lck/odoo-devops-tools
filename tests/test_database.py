@@ -199,3 +199,97 @@ def test_system_parameters_no_database_on_empty_or_invalid_ini(tmp_path, extra):
         result = odt._run_set_system_parameters_cli("docker", [str(tmp_path)], "odoo-compose")
         assert result == (1 if "a =" in extra else 0)
         execute.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ["docker", "venv"])
+@pytest.mark.parametrize("interactive", [False, True])
+def test_psql_connection_and_terminal(tmp_path, monkeypatch, target, interactive):
+    project(tmp_path, "[config]\ndb_name = demo\ndb_host = localhost\ndb_port = 5433\n"
+                      "db_user = testuser\ndb_password = private-db-password\ndb_sslmode = require\n")
+    monkeypatch.setenv("POSTGRES_BIN", str(tmp_path / "postgres bin"))
+    monkeypatch.setattr(odt.sys.stdin, "isatty", lambda: interactive)
+    monkeypatch.setattr(odt.sys.stdout, "isatty", lambda: interactive)
+    forwarded = [] if interactive else ["-v", "git_ref=feature/test", "-c", "SELECT '--root';"]
+    ini = tmp_path / "odoo-project.ini"
+    before = ini.read_bytes()
+    with patch.object(odt.subprocess, "run") as run:
+        run.return_value.returncode = 0 if interactive else 3
+        assert odt._run_psql_cli(target, [str(ini), *forwarded], "odoo-compose") == (0 if interactive else 3)
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        kwargs = run.call_args.kwargs
+        defaults = ["-X", "-v", "ON_ERROR_STOP=1", "-d", "demo", *forwarded]
+        if target == "docker":
+            assert command == (odt._workspace_docker_command() + ["compose", "exec"]
+                               + ([] if interactive else ["-T"]) + ["db", "psql", "-U", "odoo", *defaults])
+            assert kwargs["env"] is None
+        else:
+            assert command == [odt._workspace_postgres_command("psql"), *defaults]
+            assert {k: kwargs["env"][k] for k in ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGSSLMODE")} == {
+                "PGHOST": "localhost", "PGPORT": "5433", "PGUSER": "testuser",
+                "PGPASSWORD": "private-db-password", "PGSSLMODE": "require",
+            }
+        assert "private-db-password" not in command
+        assert kwargs.keys() == {"cwd", "env", "check"}
+        assert kwargs["cwd"] == tmp_path.resolve()
+    assert ini.read_bytes() == before
+    assert not (tmp_path / "compose.yaml").exists()
+
+
+@pytest.mark.parametrize("selection", ["cwd", "root", "root_equals", "ini", "directory"])
+def test_psql_argument_forwarding(tmp_path, monkeypatch, selection):
+    project(tmp_path, "[config]\ndb_name = demo\n")
+    monkeypatch.chdir(tmp_path)
+    choices = {"cwd": [], "root": ["-r", str(tmp_path)], "root_equals": [f"--root={tmp_path}"],
+               "ini": [str(tmp_path / "odoo-project.ini")], "directory": [str(tmp_path)]}
+    # Neither option-like values nor psql's own options should be parsed by the wrapper.
+    args = ["-c", "--help", "-v", "key=some value", "--no-align", "-c", "--root"]
+    with patch.object(odt.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert odt._run_psql_cli("venv", [*choices[selection], "--", *args], "odoo-compose") == 0
+        assert run.call_args.args[0][-len(args):] == args
+        assert odt._run_psql_cli("venv", [*choices[selection], *args], "odoo-compose") == 0
+        assert run.call_args.args[0][-len(args):] == args
+
+
+def test_psql_rejects_docker_project_mismatch(tmp_path, caplog):
+    project(tmp_path, "[docker]\nproject_name = expected\n[config]\ndb_name = demo\n")
+    compose = tmp_path / "compose.yaml"
+    compose.write_text("name: other\nservices: {}\n", encoding="utf-8")
+    ini = tmp_path / "odoo-project.ini"
+    before = ini.read_bytes(), compose.read_bytes()
+    with patch.object(odt.subprocess, "run") as run, pytest.raises(SystemExit) as exc:
+        odt._run_psql_cli("docker", [str(tmp_path)], "odoo-compose")
+    assert exc.value.code == 1
+    run.assert_not_called()
+    assert "project name mismatch" in caplog.text
+    assert (ini.read_bytes(), compose.read_bytes()) == before
+
+
+def test_psql_default_database_and_missing_native_database(tmp_path, caplog):
+    project(tmp_path)
+    with patch.object(odt.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert odt._run_psql_cli("docker", [str(tmp_path)], "odoo-compose") == 0
+        assert run.call_args.args[0][-2:] == ["-d", "odoo"]
+        run.reset_mock()
+        assert odt._run_psql_cli("venv", [str(tmp_path)], "odoo-compose") == 1
+        run.assert_not_called()
+    assert "[config].db_name" in caplog.text
+
+
+@pytest.mark.skipif(odt.os.name == "nt", reason="POSIX mock executable")
+def test_psql_cli_preserves_stdin_stdout_and_exit_status(tmp_path, monkeypatch):
+    from tests.common import CLI
+
+    project(tmp_path, "[config]\ndb_name = demo\n")
+    executable = tmp_path / "psql"
+    executable.write_text("#!/bin/sh\ncat\nprintf 'query diagnostic\\n' >&2\nexit 3\n", encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setenv("POSTGRES_BIN", str(tmp_path))
+    result = odt.subprocess.run([odt.sys.executable, str(CLI), "venv", "psql"], cwd=tmp_path,
+                                input="SELECT 1;\n", text=True, capture_output=True, check=False)
+    assert result.returncode == 3
+    assert result.stdout == "SELECT 1;\n"
+    assert "query diagnostic" in result.stderr
+    assert "Loading project configuration" in result.stderr
