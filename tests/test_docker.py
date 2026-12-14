@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -615,6 +616,12 @@ def test_real_docker_workspace_source(linux_docker):
     (["--build"], [["build"]]),
     (["--pull"], [["pull", "--ignore-buildable", "--policy", "always"]]),
     (["--pull", "--build"], [["pull", "--ignore-buildable", "--policy", "always"], ["build", "--pull"]]),
+    (["--pull", "db"], [["pull", "--ignore-buildable", "--policy", "always", "db"]]),
+    (["--pull", "mailpit", "db", "mailpit"], [["pull", "--ignore-buildable", "--policy", "always", "mailpit", "db"]]),
+    (["--build", "--pull", "db"], [["pull", "--ignore-buildable", "--policy", "always", "db"], ["build"]]),
+    (["--build", "--pull", "odoo"], [["build", "--pull", "odoo"], ["build", "worker"]]),
+    (["--pull", "worker", "db", "--build"], [["pull", "--ignore-buildable", "--policy", "always", "db"], ["build", "--pull", "worker"], ["build", "odoo"]]),
+    (["--build", "--pull", "odoo", "worker", "db"], [["pull", "--ignore-buildable", "--policy", "always", "db"], ["build", "--pull", "odoo", "worker"]]),
 ])
 def test_setup_build_and_pull(tmp_path, flags, expected):
     ini = tmp_path / "odoo-project.ini"
@@ -626,11 +633,28 @@ def test_setup_build_and_pull(tmp_path, flags, expected):
         assert (cwd / "compose.yaml").is_file()
         commands.append(command)
 
+    model = {"services": {"db": {"image": "postgres:16"}, "mailpit": {"image": "mailpit:1"},
+                          "odoo": {"build": {"context": "."}}, "worker": {"build": {"context": "."}}}}
     with patch.object(odt, "_workspace_docker_command", return_value=["docker"]), \
+            patch.object(odt, "_workspace_command", return_value=json.dumps(model).encode()) as inspect, \
             patch.object(odt, "_run_checked", side_effect=execute), \
             patch.object(odt, "require_venv") as native:
         odt._run_setup_cli("docker", [str(ini), *flags], "odoo-compose docker", flags)
+    selected = []
+    if "--pull" in flags:
+        for name in flags[flags.index("--pull") + 1:]:
+            if name.startswith("--"):
+                break
+            if name not in selected:
+                selected.append(name)
+    if selected:
+        inspect.assert_called_once_with(["docker", "compose", "config", "--format", "json"], tmp_path, capture=True)
+    else:
+        inspect.assert_not_called()
     assert commands == [["docker", "compose", *cmd] for cmd in expected]
+    record = json.loads((tmp_path / ".odt-env" / "last-provisioning.json").read_text())
+    assert record["options"]["pull"] == ("--pull" in flags)
+    assert record["options"]["pull_services"] == selected
     native.assert_not_called()
     assert not (tmp_path / "venv").exists()
 
@@ -646,3 +670,25 @@ def test_setup_pull_failure_skips_build(tmp_path):
     assert exc.value.code == 1
     assert execute.call_count == 1
     assert execute.call_args.args[0] == ["docker", "compose", "pull", "--ignore-buildable", "--policy", "always"]
+
+
+@pytest.mark.parametrize("flags, error", [
+    (["--pull", "odoo"], "requires --build"),
+    (["--pull", "db", "unknown", "--build"], "Unknown Docker Compose service 'unknown'"),
+    (["--pull", "db", "odoo"], "requires --build"),
+    (["--pull", "mailpit"], "Unknown Docker Compose service 'mailpit'"),
+])
+def test_setup_rejects_invalid_pull_selection(tmp_path, flags, error, caplog):
+    ini = tmp_path / "odoo-project.ini"
+    ini.write_text(DEFAULT_INI)
+    model = {"services": {"db": {"image": "postgres:16", "environment": {"PASSWORD": "never-log-this-secret"}},
+                          "odoo": {"build": {"context": "."}}}}
+    with patch.object(odt, "_workspace_docker_command", return_value=["docker"]), \
+            patch.object(odt, "_workspace_command", return_value=json.dumps(model).encode()), \
+            patch.object(odt, "_run_checked") as execute:
+        with pytest.raises(SystemExit) as exc:
+            odt._run_setup_cli("docker", [str(ini), *flags], "odoo-compose docker", flags)
+    assert exc.value.code == 1
+    assert error in caplog.text
+    assert "never-log-this-secret" not in caplog.text
+    execute.assert_not_called()

@@ -771,9 +771,20 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 <dl class="cli-reference">
 <dt><code>--build</code></dt>
 <dd><p>Build all locally buildable Docker images, or recreate <code>ROOT/venv</code> and rebuild the wheelhouse for Venv. Does not start services.</p></dd>
-<dt><code>--pull</code></dt>
-<dd><p>Refresh images of non-buildable Docker services. Combine with <code>--build</code> to refresh base images before building. Docker only.</p></dd>
+<dt><code>--pull [SERVICE ...]</code></dt>
+<dd><p>Refresh images for selected Docker services, or all non-buildable services if no names are given. Combine with <code>--build</code> to refresh the selected buildable services' base images (all base images if no names are given). Explicitly selecting a buildable service requires <code>--build</code>. The build still covers all buildable services.</p></dd>
 </dl>
+
+```bash
+# Refresh only Odoo base images and build
+odoo-compose docker setup --sync --build --pull odoo
+# Refresh only PostgreSQL (without building)
+odoo-compose docker setup --pull db
+# Refresh all images and build
+odoo-compose docker setup --pull --build
+```
+
+Place an explicit `ROOT|INI` argument before `--pull`, or use `--root`.
 
 **Virtualenv, tools and bundles (Venv only)**
 

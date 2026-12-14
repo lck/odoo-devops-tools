@@ -252,6 +252,7 @@ class SetupOptions:
     reuse_wheelhouse: bool = False
     build: bool = False
     pull: bool = False
+    pull_services: tuple[str, ...] = ()
     clear_pip_cache: bool = False
     no_configs: bool = False
     no_data_dir: bool = False
@@ -5129,6 +5130,50 @@ def _log_setup_summary(
             _logger.info("  - layer #%s: %s", layer_idx+1, source_ini_layer)
 
 
+def _prepare_docker_images(layout: Layout, options: SetupOptions) -> None:
+    compose = _workspace_docker_command() + ["compose"]
+    pull_command = ["pull", "--ignore-buildable", "--policy", "always"]
+    commands: list[list[str]] = []
+    if options.pull and options.pull_services:
+        # Ask Compose for its effective model, including overrides. Never log
+        # the JSON: it may contain resolved environment variables and secrets.
+        command = compose + ["config", "--format", "json"]
+        _logger.info("Inspecting Docker services: %s", _format_cmd(command))
+        model = json.loads(_workspace_command(command, layout.root, capture=True))
+        services = model["services"]
+        buildable = [name for name, service in services.items() if service.get("build") is not None]
+        selected = list(dict.fromkeys(options.pull_services))
+        for name in selected:
+            if name not in services:
+                raise ValueError(f"Unknown Docker Compose service '{name}' for --pull.")
+            if name in buildable and not options.build:
+                raise ValueError(f"Service '{name}' requires --build when using --pull.")
+        pull_images = [name for name in selected if name not in buildable]
+        pull_base = [name for name in selected if name in buildable]
+        if pull_images:
+            commands.append(pull_command + pull_images)
+        if options.build:
+            if pull_base:
+                commands.append(["build", "--pull", *pull_base])
+                remaining = [name for name in buildable if name not in pull_base]
+                if remaining:
+                    commands.append(["build", *remaining])
+            else:
+                commands.append(["build"])
+    else:
+        # Preserve the existing all-services behavior and the plain build path.
+        if options.pull:
+            commands.append(pull_command)
+        if options.build:
+            commands.append(["build"] + (["--pull"] if options.pull else []))
+
+    for args in commands:
+        command = compose + args
+        action = "pull" if args[0] == "pull" else "build"
+        _logger.info("%s Docker images: %s", "Pulling" if action == "pull" else "Building", _format_cmd(command))
+        _run_checked(command, cwd=layout.root, err_msg=f"Failed to {action} Docker images.", stream_output=True)
+
+
 def _sync_project_impl(
         ini_path: Path,
         options: SetupOptions,
@@ -5186,15 +5231,7 @@ def _sync_project_impl(
     _generate_native_artifacts(layout, cfg, options)
 
     if options.target == "docker" and (options.pull or options.build):
-        compose = _workspace_docker_command() + ["compose"]
-        if options.pull:
-            command = compose + ["pull", "--ignore-buildable", "--policy", "always"]
-            _logger.info("Pulling Docker images: %s", _format_cmd(command))
-            _run_checked(command, cwd=layout.root, err_msg="Failed to pull Docker images.", stream_output=True)
-        if options.build:
-            command = compose + ["build"] + (["--pull"] if options.pull else [])
-            _logger.info("Building Docker images: %s", _format_cmd(command))
-            _run_checked(command, cwd=layout.root, err_msg="Failed to build Docker images.", stream_output=True)
+        _prepare_docker_images(layout, options)
 
     bundle_created: Optional[Path] = None
     if options.bundle_output is not None:
@@ -5250,6 +5287,7 @@ def sync_project(
         path_variables: Optional[dict[str, str]] = None,
         install_tools: Optional[dict[str, str]] = None,
         pull: bool = False,
+        pull_services: tuple[str, ...] = (),
         force_odoo: bool = False,
         force_addons: bool = False,
 ) -> None:
@@ -5268,6 +5306,7 @@ def sync_project(
         reuse_wheelhouse=reuse_wheelhouse,
         build=build,
         pull=pull,
+        pull_services=pull_services,
         clear_pip_cache=clear_pip_cache,
         no_configs=no_configs,
         no_data_dir=no_data_dir,
@@ -5354,6 +5393,7 @@ def sync_project(
             "reuse_wheelhouse": reuse_wheelhouse,
             "build": build,
             "pull": pull,
+            "pull_services": list(pull_services),
             "clear_pip_cache": clear_pip_cache,
             "no_configs": no_configs,
             "no_data_dir": no_data_dir,
@@ -6123,6 +6163,8 @@ def build_parser(
 Examples:
   odoo-compose docker setup --sync --build
   odoo-compose docker setup --pull --build
+  odoo-compose docker setup --sync --build --pull odoo
+  odoo-compose docker setup --pull db
   odoo-compose docker setup --sync --create-docker-deploy
   odoo-compose docker setup ./odoo-project.ini --show-last-run
 """
@@ -6167,7 +6209,7 @@ Examples:
     )
     # Shared provisioning options not exposed by both workflows.
     parser.set_defaults(
-        pull=False,
+        pull=None,
         reuse_wheelhouse=False,
         clear_pip_cache=False,
         build_bundle=None,
@@ -6238,8 +6280,9 @@ Examples:
         )
     else:
         parser.add_argument(
-            "--pull", action="store_true",
-            help="Refresh non-buildable service images; with --build, also refresh base images.",
+            "--pull", nargs="*", metavar="SERVICE",
+            help=("Refresh selected service images (all if no names are given). "
+                  "Buildable services require --build to refresh their base images."),
         )
         parser.add_argument(
             "--create-docker-deploy",
@@ -7973,7 +8016,8 @@ odoo-compose docker up --build
 
 Open <http://localhost:8069> and initialize or restore the development database
 as needed. Run subsequent commands from the repository root.
-The Docker workflow starts Odoo and PostgreSQL through Compose."""
+The Docker workflow starts Odoo and PostgreSQL through Compose.
+To refresh only Odoo base images, use `odoo-compose docker setup --build --pull odoo`."""
         daily = """Run these commands from the repository root.
 
 Synchronize Git sources and rebuild the Docker environment:
@@ -8533,7 +8577,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         parser.error("--build-bundle cannot be used together with --show-last-run.")
 
     if bool(getattr(args, 'show_last_run', False)):
-        if args.build or args.pull or args.reuse_wheelhouse or args.clear_pip_cache:
+        if args.build or args.pull is not None or args.reuse_wheelhouse or args.clear_pip_cache:
             parser.error("Build and pull options cannot be combined with --show-last-run.")
         if args.sync is not None or args.sync_force is not None:
             parser.error("Sync options cannot be combined with --show-last-run.")
@@ -8548,7 +8592,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
     clear_pip_cache = bool(args.clear_pip_cache)
     reuse_wheelhouse = bool(args.reuse_wheelhouse)
     build = bool(args.build)
-    pull = bool(args.pull)
+    pull = args.pull is not None
+    pull_services = tuple(dict.fromkeys(args.pull or []))
     no_configs = bool(getattr(args, 'no_configs', False))
     no_data_dir = bool(getattr(args, 'no_data_dir', False))
     create_docker_deploy_requested = bool(getattr(args, 'create_docker_deploy', False))
@@ -8704,6 +8749,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             path_variables=path_variables,
             install_tools=install_tools,
             pull=pull,
+            pull_services=pull_services,
             force_odoo=force_odoo,
             force_addons=force_addons,
         )

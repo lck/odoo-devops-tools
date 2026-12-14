@@ -61,6 +61,10 @@ class GeneratedCompletions(WorkspaceTest):
           [[ " ${COMPREPLY[*]} " == *' addons '* ]]
           COMP_WORDS=(odoo-compose venv setup --sync --sy); COMP_CWORD=4; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --sync-force '* ]]
+          COMP_WORDS=(odoo-compose docker setup --pu); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --pull '* ]]
+          COMP_WORDS=(odoo-compose venv setup --pu); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " != *' --pull '* ]]
           COMP_WORDS=(odoo-compose docker setup --bu); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --build '* ]]
           [[ " ${COMPREPLY[*]} " != *' --build-bundle '* ]]
