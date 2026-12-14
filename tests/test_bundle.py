@@ -46,7 +46,7 @@ def bundle(root: Path):
     ini = write_ini(root / "project.ini")
     source = root / "source"
     source.mkdir()
-    e2e_cli("venv", "setup", ini, "--root", source, "--sync-all", "--build")
+    e2e_cli("venv", "setup", ini, "--root", source, "--sync", "all", "--build")
     (source / "odoo-addons/oca-web/odt-bundle-dirty-marker.txt").write_text("dirty")
     e2e_cli("venv", "setup", ini, "--root", source, "--build-bundle", "--reuse-wheelhouse", expect_failure=True)
     expected = source / "bundles/source-bundle.zip"

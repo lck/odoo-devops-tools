@@ -6,6 +6,7 @@
 
 - Unify Docker and Venv setup builds with `--build`; refresh Docker images explicitly with `--pull`.
 - Simplify Venv build and bundle options: `--reuse-wheelhouse`, `--build-bundle`, `--restore-bundle` and `--clear-pip-cache`.
+- Simplify Git synchronization with `--sync` and `--sync-force`, including selective Odoo and addon synchronization.
 
 ## 1.28.4 (2026-12-12)
 

@@ -58,9 +58,85 @@ class GitSourceSelection(WorkspaceTest):
 
     def test_explicit_sync_all_clones_odoo_even_in_image_mode(self):
         self.config()
-        self.setup_ws("docker", "--sync-all")
+        self.setup_ws("docker", "--sync", "all")
         self.assertTrue((self.ws / "odoo/odoo-bin").exists())
         self.assertTrue((self.ws / "odoo-addons/one/marker.txt").exists())
+
+    def test_force_sync_selectively_reclones_and_preserves_normal_sync(self):
+        for flow, flags, expected in (
+            ("docker", ("--sync-force", "odoo"), ("force", "none")),
+            ("venv", ("--sync-force", "addons"), ("none", "force")),
+            ("docker", ("--sync-force", "all"), ("force", "force")),
+            ("venv", ("--sync-force",), ("force", "force")),
+            ("docker", ("--sync", "--sync-force", "addons"), ("normal", "force")),
+            ("venv", ("--sync-force", "odoo", "--sync"), ("force", "normal")),
+            ("docker", ("--sync", "all", "--sync-force", "addons"), ("normal", "force")),
+        ):
+            with self.subTest(flow=flow, flags=flags):
+                self.config(docker_source="workspace")
+                self.setup_ws(flow, "--sync", "all")
+                paths = (self.ws / "odoo", self.ws / "odoo-addons/one")
+                # A local Git configuration marker survives normal fetch/checkout,
+                # but is lost on reclone. Dirty files are only added to force targets.
+                for path, mode in zip(paths, expected):
+                    git(path, "config", "odt.test-marker", "keep")
+                    if mode == "force":
+                        (path / "marker.txt").write_text("discard me")
+                output = self.setup_ws(flow, *flags)
+                for path, mode in zip(paths, expected):
+                    self.assertEqual((path / "marker.txt").read_text(), "initial\n")
+                    marker = run("git", "-C", path, "config", "--get", "odt.test-marker")
+                    self.assertEqual(marker.returncode, 1 if mode == "force" else 0)
+                    self.assertEqual(output.count(f"Force sync: removing {path} before cloning"), int(mode == "force"))
+                    self.assertEqual(sum(f" -> {path} (branch=" in line for line in output.splitlines()), int(mode != "none"))
+
+    def test_force_auto_respects_docker_image_mode_and_explicit_local_sources(self):
+        self.config(docker_source="image")
+        self.setup_ws("docker", "--sync-force")
+        self.assertFalse((self.ws / "odoo").exists())
+        self.assertTrue((self.ws / "odoo-addons/one/.git").is_dir())
+        self.config(odoo="local", addon="local", docker_source="workspace")
+        self.setup_ws("docker", "--sync-force", "all")
+        self.assertEqual((self.odoo / "marker.txt").read_text(), "initial\n")
+        self.assertEqual((self.addon / "marker.txt").read_text(), "initial\n")
+        self.assertTrue((self.odoo / ".git").is_dir())
+        self.assertTrue((self.addon / ".git").is_dir())
+
+    def test_force_sync_checks_all_destinations_before_removing_repositories(self):
+        self.config(docker_source="workspace")
+        self.setup_ws("docker", "--sync", "all")
+        odoo_path = self.ws / "odoo"
+        (odoo_path / "marker.txt").write_text("keep me")
+        # An unknown non-Git directory must not be deleted even with force.
+        unsafe = self.ws / "odoo-addons/unsafe"
+        unsafe.mkdir()
+        (unsafe / "keep.txt").write_text("keep me")
+        with (self.ws / "odoo-project.ini").open("a") as f:
+            f.write(f"\n[addons.unsafe]\nrepo = {self.addon}\nbranch = main\n")
+        fails(self.invoke("docker", "setup", "--sync-force", "all"), "Refusing to remove a non-Git directory")
+        self.assertEqual((odoo_path / "marker.txt").read_text(), "keep me")
+        self.assertEqual((unsafe / "keep.txt").read_text(), "keep me")
+
+    def test_force_sync_does_not_delete_local_path_inside_managed_checkout(self):
+        self.config(docker_source="workspace")
+        self.setup_ws("docker", "--sync", "all")
+        local = self.ws / "odoo/local-addons"
+        local.mkdir()
+        (local / "keep.txt").write_text("keep me")
+        with (self.ws / "odoo-project.ini").open("a") as f:
+            f.write(f"\n[addons.local]\npath = {local}\n")
+        fails(self.invoke("docker", "setup", "--sync-force", "odoo"), "overlaps a configured local source")
+        self.assertEqual((local / "keep.txt").read_text(), "keep me")
+
+    def test_force_sync_refuses_symlink_destination(self):
+        self.config(docker_source="workspace")
+        try:
+            (self.ws / "odoo").symlink_to(self.odoo, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks unavailable")
+        fails(self.invoke("venv", "setup", "--sync-force", "odoo"), "Unsafe force-sync destination")
+        self.assertTrue((self.odoo / ".git").is_dir())
+        self.assertEqual((self.odoo / "marker.txt").read_text(), "initial\n")
 
     def test_local_sources_are_not_cloned(self):
         self.config(odoo="local", addon="git")
@@ -173,7 +249,7 @@ def test_nested_addon_cli_workflows(tmp_path):
     workspace.mkdir()
     # Exercise --set on the actual CLI; setup must persist the option for later use.
     ini = write_addon_project(workspace, options)
-    output = ok(cli("docker", "setup", workspace / "odoo-project.ini", "--root", workspace, "--sync-addons", "--create-docker-deploy",
+    output = ok(cli("docker", "setup", workspace / "odoo-project.ini", "--root", workspace, "--sync", "addons", "--create-docker-deploy",
            "--set", "addons.company:subdirectory=src/addons", "--no-provisioning-log"))
     root = workspace / "odoo-addons/company"
     assert (root / "root_module/__manifest__.py").is_file()

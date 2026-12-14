@@ -758,17 +758,13 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 **Repository synchronization**
 
 <dl class="cli-reference">
-<dt><code>--sync</code></dt>
-<dd><p>Automatically synchronize only the Git sources used by the selected workflow. In Docker, Odoo is synced only with <code>[docker].odoo_source = workspace</code>; in Venv, Git-managed Odoo is synced. Both workflows sync configured Git addons.</p></dd>
-<dt><code>--sync-odoo</code></dt>
-<dd><p>Sync Git-managed Odoo sources; reuse <code>[odoo].path</code> without Git sync when a local path is configured.</p></dd>
-<dt><code>--sync-addons</code></dt>
-<dd><p>Sync Git-managed addons into <code>ROOT/odoo-addons/</code>.</p></dd>
-<dt><code>--sync-all</code></dt>
-<dd><p>Explicitly select both Odoo and addon sources, regardless of the selected workflow. Unlike <code>--sync</code>, this can fetch Odoo sources even when Docker runs Odoo from the base image.</p></dd>
+<dt><code>--sync [odoo|addons|all]</code></dt>
+<dd><p>Synchronize selected Git sources. Without a target, sync the sources needed by the workflow: Git addons and Odoo for Venv or Docker with <code>odoo_source = workspace</code>. Use <code>all</code> to explicitly select both.</p></dd>
+<dt><code>--sync-force [odoo|addons|all]</code></dt>
+<dd><p>Reclone selected Git repositories, discarding local changes. Local sources configured with <code>path</code> are never removed. Combine with <code>--sync</code> to synchronize other sources normally, e.g. <code>--sync --sync-force addons</code>.</p></dd>
 </dl>
 
-> **Note:** To avoid losing local work, synchronization stops if a target Git repository has uncommitted changes or commits not present on the remote branch. Commit or stash your changes, or push or reconcile your unpublished commits, before syncing.
+> **Note:** Normal synchronization protects uncommitted changes and unpublished commits. Use <code>--sync-force</code> only when you intend to discard local changes.
 
 **Runtime build**
 
@@ -1581,7 +1577,7 @@ db_password = odoo
 CLI override example:
 
 ```bash
-odoo-compose venv setup odoo-project.ini --sync-all --build -e branch=dev -e db=odoo_dev
+odoo-compose venv setup odoo-project.ini --sync all --build -e branch=dev -e db=odoo_dev
 ```
 
 ### `[virtualenv]`

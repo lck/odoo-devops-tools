@@ -247,6 +247,8 @@ _CLI_COMMANDS_NAMES = [name for name, _ in _CLI_COMMANDS]
 class SetupOptions:
     sync_odoo: bool
     sync_addons: bool
+    force_odoo: bool = False
+    force_addons: bool = False
     reuse_wheelhouse: bool = False
     build: bool = False
     pull: bool = False
@@ -2919,7 +2921,7 @@ def _docker_workspace_odoo_path(layout: Layout, cfg: ProjectConfig) -> Path:
     if not source.exists() or not source.is_dir():
         raise Exception(
             f"Docker workspace Odoo source not found: {source}. "
-            "Run with --sync-odoo/--sync-all first, or provide an existing [odoo].path."
+            "Run with --sync first, or provide an existing [odoo].path."
         )
     odoo_bin = source / "odoo-bin"
     if not odoo_bin.is_file():
@@ -3030,7 +3032,7 @@ def stage_docker_addons(layout: Layout, cfg: ProjectConfig, docker_context_dir: 
         if not source_root.exists():
             raise Exception(
                 f"Addon source for [addons.{addon_name}] does not exist: {source_root}. "
-                "Run with --sync-addons/--sync-all first, or provide an existing local path."
+                "Run with --sync first, or provide an existing local path."
             )
         if not source_root.is_dir():
             raise Exception(
@@ -3253,7 +3255,7 @@ def _render_docker_local_addon_volumes(layout: Layout, cfg: ProjectConfig) -> li
         if not source_root.exists():
             raise Exception(
                 f"Addon source for [addons.{addon_name}] does not exist: {source_root}. "
-                "Run with --sync-addons/--sync-all first, or provide an existing local path."
+                "Run with --sync first, or provide an existing local path."
             )
         if not source_root.is_dir():
             raise Exception(
@@ -4703,7 +4705,40 @@ def _prepare_virtualenv(layout: Layout, cfg: ProjectConfig, options: SetupOption
     return venv_py
 
 
-def _sync_git_source(dest: Path, spec: Union[OdooSpec, AddonSpec]) -> None:
+def _validate_force_sync_destinations(layout: Layout, cfg: ProjectConfig, options: SetupOptions) -> None:
+    """Check every selected destination before any destructive Git operation."""
+    destinations = []
+    if options.force_odoo and not cfg.odoo.is_local:
+        destinations.append(layout.odoo_dir)
+    if options.force_addons:
+        destinations.extend(_resolve_addon_path(layout, name, spec)
+                            for name, spec in cfg.addons.items() if not spec.is_local)
+    if not destinations:
+        return
+
+    local_sources = []
+    if cfg.odoo.is_local:
+        local_sources.append(_resolve_odoo_path(layout, cfg.odoo))
+    local_sources.extend(_resolve_addon_path(layout, name, spec)
+                         for name, spec in cfg.addons.items() if spec.is_local)
+    data_dir = _resolve_workspace_path(layout, str(cfg.config.get("data_dir") or ""), layout.data_dir)
+    for dest in destinations:
+        if dest.is_symlink() or dest.resolve() != dest.absolute() or not _is_path_within(dest, layout.root):
+            raise ValueError(f"Unsafe force-sync destination: {dest}")
+        if any(_is_path_within(source, dest) or _is_path_within(dest, source) for source in local_sources):
+            raise ValueError(f"Force-sync destination overlaps a configured local source: {dest}")
+        if _is_path_within(data_dir, dest):
+            raise ValueError(f"Force-sync destination contains the Odoo data directory: {dest}")
+        if dest.exists() and (not dest.is_dir() or (
+                any(dest.iterdir()) and (not (dest / ".git").is_dir() or (dest / ".git").is_symlink()))):
+            raise ValueError(f"Refusing to remove a non-Git directory during force sync: {dest}")
+
+
+def _sync_git_source(dest: Path, spec: Union[OdooSpec, AddonSpec], *, force: bool = False) -> None:
+    if force and dest.exists():
+        _logger.warning("Force sync: removing %s before cloning %s (local changes will be lost)",
+                        dest, _redact_url_secret(spec.repo))
+        _rmtree(dest)
     if spec.commit or spec.shallow:
         ensure_repo(spec.repo, dest, branch=spec.branch, depth=1, single_branch=True, fetch_all=False)
         if spec.commit:
@@ -4715,7 +4750,8 @@ def _sync_git_source(dest: Path, spec: Union[OdooSpec, AddonSpec]) -> None:
         checkout_branch(dest, spec.branch, fetch_all=True, depth=None)
 
 
-def _sync_odoo_source(layout: Layout, cfg: ProjectConfig, sync_odoo: bool, venv_py: Optional[Path]) -> list[Path]:
+def _sync_odoo_source(layout: Layout, cfg: ProjectConfig, sync_odoo: bool, venv_py: Optional[Path],
+                      *, force: bool = False) -> list[Path]:
     req_files: list[Path] = []
     if sync_odoo:
         odoo_dest = _validate_local_odoo_path(layout, cfg.odoo)
@@ -4732,7 +4768,7 @@ def _sync_odoo_source(layout: Layout, cfg: ProjectConfig, sync_odoo: bool, venv_
                     cfg.odoo.commit,
                     cfg.odoo.branch,
                 )
-            _sync_git_source(odoo_dest, cfg.odoo)
+            _sync_git_source(odoo_dest, cfg.odoo, force=force)
 
         odoo_req = odoo_dest / "requirements.txt"
         if not odoo_req.exists():
@@ -4757,6 +4793,7 @@ def _sync_addon_sources(
         sync_addons: bool,
         venv_py: Optional[Path],
         docker_requested: bool,
+        *, force: bool = False,
 ) -> tuple[list[Path], list[Path]]:
     req_files: list[Path] = []
     addon_req_files: list[Path] = []
@@ -4782,7 +4819,7 @@ def _sync_addon_sources(
                         spec.commit,
                         spec.branch,
                     )
-                _sync_git_source(dest, spec)
+                _sync_git_source(dest, spec, force=force)
 
         modules_path = _resolve_addon_modules_path(layout, addon_name, spec)
         addon_req = modules_path / "requirements.txt"
@@ -4812,7 +4849,7 @@ def _provision_dependencies(
         if not layout.odoo_dir.exists() or not layout.odoo_dir.is_dir():
             raise Exception(
                 f"Odoo directory not found: {layout.odoo_dir}. "
-                "Run with --sync-odoo/--sync-all first (or ensure ROOT/odoo exists)."
+                "Run with --sync first (or ensure ROOT/odoo exists)."
             )
 
         lock_path = layout.wheelhouse_dir / "all-requirements.lock.txt"
@@ -4988,9 +5025,9 @@ def _log_setup_summary(
 ) -> None:
     synced: list[str] = []
     if options.sync_odoo:
-        synced.append("odoo")
+        synced.append("odoo (force)" if options.force_odoo else "odoo")
     if options.sync_addons:
-        synced.append("addons")
+        synced.append("addons (force)" if options.force_addons else "addons")
 
     _logger.info("OK")
     _logger.info(f"  Version:            {__version__}")
@@ -5123,6 +5160,7 @@ def _sync_project_impl(
         path_variables=_ini_path_variables(ini_path.parent, root),
     )
 
+    _validate_force_sync_destinations(layout, cfg, options)
     layout = _prepare_setup_layout(layout, cfg, ini_path, options, vars_overrides,
                                    ini_overrides, preserved_db_name)
     if options.install_tools is not None:
@@ -5136,9 +5174,9 @@ def _sync_project_impl(
             layout.data_dir.mkdir(parents=True, exist_ok=True)
     layout.addons_root.mkdir(parents=True, exist_ok=True)
 
-    req_files = _sync_odoo_source(layout, cfg, options.sync_odoo, venv_py)
+    req_files = _sync_odoo_source(layout, cfg, options.sync_odoo, venv_py, force=options.force_odoo)
     addon_files, addon_req_files = _sync_addon_sources(
-        layout, cfg, options.sync_addons, venv_py, options.target == "docker",
+        layout, cfg, options.sync_addons, venv_py, options.target == "docker", force=options.force_addons,
     )
     req_files.extend(addon_files)
     _provision_dependencies(layout, cfg, options, venv_py, req_files)
@@ -5212,6 +5250,8 @@ def sync_project(
         path_variables: Optional[dict[str, str]] = None,
         install_tools: Optional[dict[str, str]] = None,
         pull: bool = False,
+        force_odoo: bool = False,
+        force_addons: bool = False,
 ) -> None:
     # CLI sources are already materialized, including overrides. Applying them
     # again could rebind ${project} or ${cwd} against the effective INI.
@@ -5221,8 +5261,10 @@ def sync_project(
     # A portable bundle is only produced after a successful runtime build.
     build = build or bundle_output is not None
     options = SetupOptions(
-        sync_odoo=sync_odoo,
-        sync_addons=sync_addons,
+        sync_odoo=sync_odoo or force_odoo,
+        sync_addons=sync_addons or force_addons,
+        force_odoo=force_odoo,
+        force_addons=force_addons,
         reuse_wheelhouse=reuse_wheelhouse,
         build=build,
         pull=pull,
@@ -5305,8 +5347,10 @@ def sync_project(
             "source_ini_layers": _redact_mapping(effective_source_ini_layers),
         },
         "options": {
-            "sync_odoo": sync_odoo,
-            "sync_addons": sync_addons,
+            "sync_odoo": options.sync_odoo,
+            "sync_addons": options.sync_addons,
+            "force_odoo": force_odoo,
+            "force_addons": force_addons,
             "reuse_wheelhouse": reuse_wheelhouse,
             "build": build,
             "pull": pull,
@@ -6107,15 +6151,14 @@ Examples:
 
     _add_ini_override_options(parser, target)
 
-    sync_group = parser.add_mutually_exclusive_group()
-    sync_group.add_argument(
-        "--sync", action="store_true",
-        help=("Sync Git sources used by this workflow: Odoo for native venv or Docker "
-              "odoo_source=workspace, plus configured Git addons"),
+    parser.add_argument(
+        "--sync", nargs="?", const=True, choices=("odoo", "addons", "all"),
+        help="Sync Git sources (auto-select for the workflow if no target is specified).",
     )
-    sync_group.add_argument("--sync-odoo", dest="odoo", action="store_true", help="Sync only Odoo repository")
-    sync_group.add_argument("--sync-addons", dest="addons", action="store_true", help="Sync only addon repositories")
-    sync_group.add_argument("--sync-all", dest="all", action="store_true", help="Sync Odoo + addons")
+    parser.add_argument(
+        "--sync-force", nargs="?", const=True, choices=("odoo", "addons", "all"),
+        help="Reclone selected Git sources, discarding local changes (auto-select if omitted).",
+    )
 
     parser.add_argument(
         "--build", action="store_true",
@@ -7551,6 +7594,10 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         f"        *) opts={shlex.quote(' '.join(options['']))} ;;",
         '    esac',
         '    case "$prev" in',
+        '        --sync|--sync-force)',
+        '            if [[ "$cur" != -* ]]; then',
+        '                mapfile -t COMPREPLY < <(compgen -W "odoo addons all" -- "$cur"); return',
+        '            fi ;;',
         '        -r|--root) mapfile -t COMPREPLY < <(compgen -d -- "$cur"); compopt -o filenames 2>/dev/null || true; return ;;',
         '        --build-bundle)',
         '            if [[ "$cur" != -* ]]; then',
@@ -7643,6 +7690,7 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '        *) return ;;',
         '    esac',
         '    case "${words[CURRENT-1]}" in',
+        '        --sync|--sync-force) [[ "$PREFIX" != -* ]] && compadd -- odoo addons all && return ;;',
         '        -r|--root) _files -/; return ;;',
         '        --build-bundle) [[ "$PREFIX" != -* ]] && _files && return ;;',
         '        --restore-bundle|-i|--include) _files; return ;;',
@@ -7712,6 +7760,8 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
                     extra = " -r -a '(__fish_complete_directories)'"
                 elif kind == 'file':
                     extra = ' -F' if opt == '--build-bundle' else ' -r -F'
+                elif opt in ('--sync', '--sync-force'):
+                    extra = " -f -a 'odoo addons all'"
                 elif opt in ('--set', '-S', '--extra-var', '-e'):
                     extra = ' -r -f'
                 else:
@@ -7756,6 +7806,8 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        $candidates = if ($wordToComplete.StartsWith("-")) { @("--help", "-h", "--version") } else { $commands }',
         '    } elseif ($action -eq "completion" -and $before.Count -eq 2) {',
         '        $candidates = $shells',
+        '    } elseif ($previous -in @("--sync", "--sync-force") -and -not $wordToComplete.StartsWith("-")) {',
+        '        $candidates = @("odoo", "addons", "all")',
         '    } elseif ($previous -in @("-r", "--root")) {',
         '        $pathType = "directory"',
         '    } elseif ($previous -eq "--build-bundle" -and -not $wordToComplete.StartsWith("-")) {',
@@ -8435,37 +8487,34 @@ def _select_sync_targets(
         args: argparse.Namespace,
         target: str,
         ini_path: Path,
-) -> tuple[bool, bool]:
-    if args.sync:
-        # Select only the Git sources required by the effective workspace.
-        # Use the merged/resolved INI so --include, --set and -e affect selection.
+) -> tuple[bool, bool, bool, bool]:
+    auto = (False, False)
+    if args.sync is True or args.sync_force is True:
+        # Use the merged INI so --include, --set and -e affect selection.
         try:
-            sync_cfg = load_project_config(
-                ini_path, log_resolved=False, log_overrides=False,
-            )
+            cfg = load_project_config(ini_path, log_resolved=False, log_overrides=False)
         except Exception as e:
             _logger.error('%s', e)
             raise SystemExit(1)
-        sync_odoo = (
-            not sync_cfg.odoo.is_local
-            and (target == "venv" or _docker_uses_workspace_odoo(sync_cfg))
+        auto = (
+            not cfg.odoo.is_local and (target == "venv" or _docker_uses_workspace_odoo(cfg)),
+            any(not addon.is_local for addon in cfg.addons.values()),
         )
-        sync_addons = any(not addon.is_local for addon in sync_cfg.addons.values())
-        _logger.info(
-            "Auto sync (--sync): Odoo Git=%s, addon Git=%s",
-            sync_odoo, sync_addons,
-        )
-    elif args.all:
-        sync_odoo, sync_addons = True, True
-    elif args.odoo:
-        sync_odoo, sync_addons = True, False
-    elif args.addons:
-        sync_odoo, sync_addons = False, True
-    else:
-        # No sync target selected -> regenerate workspace artifacts without syncing repositories.
-        sync_odoo, sync_addons = False, False
+        _logger.info("Auto sync: Odoo Git=%s, addon Git=%s", *auto)
 
-    return sync_odoo, sync_addons
+    def select(value: Any) -> tuple[bool, bool]:
+        if value is True:
+            return auto
+        return value in ("odoo", "all"), value in ("addons", "all")
+
+    sync_odoo, sync_addons = select(args.sync)
+    force_odoo, force_addons = select(args.sync_force)
+    sync_odoo = sync_odoo or force_odoo
+    sync_addons = sync_addons or force_addons
+    _logger.info("Git sync: Odoo=%s, addons=%s",
+                 "force" if force_odoo else "normal" if sync_odoo else "none",
+                 "force" if force_addons else "normal" if sync_addons else "none")
+    return sync_odoo, sync_addons, force_odoo, force_addons
 
 
 def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[str]) -> None:
@@ -8486,6 +8535,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
     if bool(getattr(args, 'show_last_run', False)):
         if args.build or args.pull or args.reuse_wheelhouse or args.clear_pip_cache:
             parser.error("Build and pull options cannot be combined with --show-last-run.")
+        if args.sync is not None or args.sync_force is not None:
+            parser.error("Sync options cannot be combined with --show-last-run.")
         root = _root_for_show_last_run(parser, args)
         try:
             _show_last_run(root)
@@ -8539,8 +8590,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             conflicting_options.append("ROOT|INI")
         if getattr(args, 'include_inis', None):
             conflicting_options.append("--include")
-        if args.sync or args.all or args.odoo or args.addons:
-            conflicting_options.append("--sync*")
+        if args.sync is not None or args.sync_force is not None:
+            conflicting_options.append("--sync/--sync-force")
         if build:
             conflicting_options.append("--build")
         if reuse_wheelhouse:
@@ -8618,7 +8669,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         parser, args, target, vars_overrides, ini_overrides,
     )
 
-    sync_odoo, sync_addons = _select_sync_targets(args, target, ini_path)
+    sync_odoo, sync_addons, force_odoo, force_addons = _select_sync_targets(args, target, ini_path)
 
     workspace_root = (root_override or ini_path.parent).resolve()
     bundle_output = (
@@ -8653,6 +8704,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             path_variables=path_variables,
             install_tools=install_tools,
             pull=pull,
+            force_odoo=force_odoo,
+            force_addons=force_addons,
         )
     except Exception as e:
         _logger.error(f'{e}')

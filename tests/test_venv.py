@@ -83,7 +83,7 @@ def native(root: Path):
     ini = write_ini(root / "project.ini")
     ws = root / "native"
     ws.mkdir()
-    e2e_cli("venv", "setup", ini, "--root", ws, "--sync-all", "--build")
+    e2e_cli("venv", "setup", ini, "--root", ws, "--sync", "all", "--build")
     require(ws / "odoo/odoo-bin")
     require(ws / "odoo-addons/oca-web/.git")
     require(ws / "odoo-addons/oca-helpdesk/.git")

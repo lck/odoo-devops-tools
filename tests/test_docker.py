@@ -305,7 +305,7 @@ def docker(root: Path):
     db = network + "-db"
     image = network + "-deploy"
     try:
-        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--sync-addons", "--create-docker-deploy")
+        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--sync", "addons", "--create-docker-deploy")
         require(ws / "odoo-addons/oca-web/.git")
         require(ws / "docker/local/Dockerfile")
         require(ws / "docker/deploy/Dockerfile")
@@ -569,7 +569,7 @@ def docker_source(root: Path):
     ws.mkdir()
     (ws / "odoo-project.ini").write_text("[odoo]\nversion = 19.0\n", encoding="utf-8")
     try:
-        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--sync-all",
+        e2e_cli("docker", "setup", ws / "odoo-project.ini", "--root", ws, "--sync", "all",
             "--set", "odoo:version=19.0",
             "--set", "virtualenv:constraints=packaging<1000",
             "--set", "docker:odoo_source=workspace")

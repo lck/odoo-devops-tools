@@ -75,7 +75,7 @@ class CLIContract(WorkspaceTest):
         ok(cli("venv", "setup", path, "-r", path, "--no-provisioning-log"))
         fails(cli("venv", "setup", path, "-r", self.ws), "must refer to the same directory")
         ok(cli("venv", "setup", "-r", path, "--no-provisioning-log"))
-        fails(cli("venv", "setup", base, "--sync", "--sync-addons", "--root", path))
+        fails(cli("venv", "setup", base, "--sync", "unknown", "--root", path))
         fails(cli("venv", "setup", "--sync", "--restore-bundle", "missing.zip", "--root", path))
 
     def test_invalid_setup_options(self):
@@ -91,6 +91,9 @@ class CLIContract(WorkspaceTest):
             ("venv", ["--restore-bundle", "x.zip", "--build-bundle"], "cannot be combined with"),
             ("docker", ["--build", "--show-last-run"], "cannot be combined with"),
             ("docker", ["--pull", "--show-last-run"], "cannot be combined with"),
+            ("venv", ["--sync-force", "unknown"], "invalid choice"),
+            ("venv", ["--restore-bundle", "x.zip", "--sync-force", "all"], "cannot be combined with"),
+            ("docker", ["--sync-force", "--show-last-run"], "cannot be combined with"),
         ):
             with self.subTest(workflow=workflow, flags=flags):
                 fails(cli(workflow, "setup", "--root", self.ws, *flags), error)

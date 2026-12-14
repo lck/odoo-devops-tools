@@ -21,6 +21,7 @@ class GeneratedCompletions(WorkspaceTest):
                 self.assertIn("set-system-parameters", script)
                 self.assertIn("psql", script)
                 self.assertIn("install-tools", script)
+                self.assertIn("sync-force", script)
                 if shell == "fish":
                     self.assertIn("action init' -l set -r -f", script)
                     self.assertIn("action init' -l extra-var -r -f", script)
@@ -56,6 +57,10 @@ class GeneratedCompletions(WorkspaceTest):
           [[ " ${COMPREPLY[*]} " != *' --name '* ]]
           COMP_WORDS=(odoo-compose docker setup --cre); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --create-docker-deploy '* ]]
+          COMP_WORDS=(odoo-compose docker setup --sync-force ad); COMP_CWORD=4; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' addons '* ]]
+          COMP_WORDS=(odoo-compose venv setup --sync --sy); COMP_CWORD=4; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --sync-force '* ]]
           COMP_WORDS=(odoo-compose docker setup --bu); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --build '* ]]
           [[ " ${COMPREPLY[*]} " != *' --build-bundle '* ]]
