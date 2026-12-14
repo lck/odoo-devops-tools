@@ -3960,8 +3960,9 @@ def _portable_project_ini(
     portable = configparser.ConfigParser(interpolation=None)
 
     for section in source.sections():
-        # System parameters can contain arbitrary secrets and are environment-specific.
-        if section in ("odoo", "workspace", "system_parameters") or section.startswith("addons."):
+        # Neutralization scripts are not bundled; system parameters are environment-specific
+        # and can contain arbitrary secrets.
+        if section in ("odoo", "workspace", "neutralize", "system_parameters") or section.startswith("addons."):
             continue
         portable.add_section(section)
         for option in _explicit_ini_keys(source, section):

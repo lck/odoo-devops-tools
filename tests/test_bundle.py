@@ -176,6 +176,12 @@ def test_bundle_extraction_rejects_case_collision_on_windows(tmp_path, monkeypat
 def test_portable_bundle_preserves_literal_ini_references(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    neutralize_dir = workspace / "neutralize"
+    neutralize_dir.mkdir()
+    (neutralize_dir / "01-custom.sql").write_text("SELECT 1;", encoding="utf-8")
+    external_dir = tmp_path / "external-neutralization"
+    external_dir.mkdir()
+    (external_dir / "02-custom.sql").write_text("SELECT 2;", encoding="utf-8")
     ini = workspace / "odoo-project.ini"
     ini.write_text(r"""[odoo]
 version = 19.0
@@ -189,7 +195,8 @@ db_password = secret
 
 [system_parameters]
 custom.setting = arbitrary-secret
-""", encoding="utf-8")
+""" + f"\n[neutralize]\npaths =\n    {neutralize_dir}\n    {external_dir}\n", encoding="utf-8")
+    original_ini = ini.read_bytes()
     cfg = odt.load_project_config(ini, log_resolved=False)
     layout = odt.Layout.from_root(workspace)
     layout.odoo_dir.mkdir()
@@ -198,13 +205,23 @@ custom.setting = arbitrary-secret
     (layout.wheelhouse_dir / "all-requirements.lock.txt").touch()
     bundle = odt.create_workspace_bundle(layout=layout, cfg=cfg, ini_path=ini,
         output_path=tmp_path / "bundle.zip", vars_overrides=None, ini_overrides=None, allow_dirty=False)
+    with zipfile.ZipFile(bundle) as archive:
+        bundled_ini = archive.read("odoo-project.ini").decode("utf-8")
+        assert "[neutralize]" not in bundled_ini
+        assert str(neutralize_dir) not in bundled_ini
+        assert str(external_dir) not in bundled_ini
+        assert not any(name.endswith(("01-custom.sql", "02-custom.sql")) for name in archive.namelist())
     imported, _ = odt.extract_workspace_bundle(bundle, tmp_path / "imported")
+    assert ini.read_bytes() == original_ini
+    assert not (imported.parent / "neutralize").exists()
     original = odt._read_ini(ini, log_overrides=False)
     restored = odt._read_ini(imported, log_overrides=False)
     for key in ("literal", "slash"):
         assert restored.get("vars", key) == original.get("vars", key)
     assert restored.get("vars", "literal") == "${missing}"
     assert restored.get("config", "db_password") == ""
+    assert original.has_section("neutralize")
+    assert not restored.has_section("neutralize")
     assert not restored.has_section("system_parameters")
     assert "arbitrary-secret" not in imported.read_text(encoding="utf-8")
 

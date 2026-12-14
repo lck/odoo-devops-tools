@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Exclude the `[neutralize]` configuration section from portable workspace bundles.
+
 ## 1.29.0 (2026-12-14)
 
 ### Changed

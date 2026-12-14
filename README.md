@@ -490,7 +490,7 @@ manifest.json
 odoo-project.ini
 ```
 
-The bundle does not include the virtualenv, data, backups, logs, generated files, Git history or neutralization scripts. If your project uses custom neutralization scripts or other external files, copy them separately and update their paths if necessary.
+The bundle does not include the virtualenv, data, backups, logs, generated files, Git history or neutralization scripts. The `[neutralize]` section is also excluded. If your project uses custom neutralization scripts or other external files, copy them separately and configure their paths on the target machine.
 
 ### 4.1. Create a workspace bundle
 
