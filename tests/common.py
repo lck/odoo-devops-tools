@@ -59,7 +59,7 @@ class WorkspaceTest(unittest.TestCase):
 
     def invoke(self, workflow="venv", command="setup", *args, root=None, **kw):
         root = root or self.ws
-        if command == "setup" and "--show-last-run" not in args and "--create-from-bundle" not in args:
+        if command == "setup" and "--show-last-run" not in args and "--restore-bundle" not in args:
             return cli(workflow, command, root / "odoo-project.ini", "--root", root, *args, **kw)
         return cli(workflow, command, "--root", root, *args, **kw)
 

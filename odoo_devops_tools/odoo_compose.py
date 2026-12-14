@@ -53,8 +53,8 @@ _COMPLETION_SHELLS = ("bash", "zsh", "fish", "powershell")
 _COMPLETION_PATH_OPTIONS = {
     "--root": "directory",
     "-r": "directory",
-    "--create-from-bundle": "file",
-    "--create-bundle": "file",
+    "--restore-bundle": "file",
+    "--build-bundle": "file",
     "-i": "file",
     "--include": "file",
 }
@@ -248,8 +248,9 @@ class SetupOptions:
     sync_odoo: bool
     sync_addons: bool
     reuse_wheelhouse: bool = False
-    create_venv: bool = False
-    clear_pip_wheel_cache: bool = False
+    build: bool = False
+    pull: bool = False
+    clear_pip_cache: bool = False
     no_configs: bool = False
     no_data_dir: bool = False
     target: str = "docker"
@@ -2228,7 +2229,7 @@ def build_wheelhouse_from_requirements(
         requirements_path: Path,
         wheelhouse_dir: Path,
         build_constraints_path: Path,
-        clear_pip_wheel_cache: bool = True,
+        clear_pip_cache: bool = True,
 ) -> None:
     """Build an offline wheelhouse from a requirements lock file."""
     if not requirements_path.exists():
@@ -2237,12 +2238,12 @@ def build_wheelhouse_from_requirements(
     _ensure_command("uv")
     wheelhouse_dir.mkdir(parents=True, exist_ok=True)
 
-    if clear_pip_wheel_cache:
-        _logger.info("Clearing pip's wheel cache")
+    if clear_pip_cache:
+        _logger.info("Clearing pip cache")
         _run_checked(
             [str(venv_python), "-m", "pip", "cache", "purge"],
             cwd=workspace_root,
-            err_msg="Failed to clear pip's wheel cache.",
+            err_msg="Failed to clear pip cache.",
         )
 
     if build_constraints_path.is_file():
@@ -4041,19 +4042,19 @@ def create_workspace_bundle(
     if not lock_path.is_file():
         raise Exception(
             f"Cannot create workspace bundle because the dependency lock is missing: {lock_path}\n"
-            "Run odoo-compose venv setup odoo-project.ini --create-venv first to build a complete wheelhouse."
+            "Run odoo-compose venv setup odoo-project.ini --build first to build a complete wheelhouse."
         )
     constraints_path = wheelhouse / "constraints.txt"
     if cfg.virtualenv.constraints and not constraints_path.is_file():
         raise Exception(
             f"Cannot create workspace bundle because constraints are missing: {constraints_path}\n"
-            "Run odoo-compose venv setup odoo-project.ini --create-venv first to build a complete wheelhouse."
+            "Run odoo-compose venv setup odoo-project.ini --build first to build a complete wheelhouse."
         )
     build_constraints_path = wheelhouse / "build-constraints.txt"
     if cfg.virtualenv.build_constraints and not build_constraints_path.is_file():
         raise Exception(
             f"Cannot create workspace bundle because build constraints are missing: {build_constraints_path}\n"
-            "Run odoo-compose venv setup odoo-project.ini --create-venv first to build a complete wheelhouse."
+            "Run odoo-compose venv setup odoo-project.ini --build first to build a complete wheelhouse."
         )
 
     included_roots = [odoo_source, wheelhouse, *addon_sources.values()]
@@ -4653,7 +4654,10 @@ def _prepare_virtualenv(layout: Layout, cfg: ProjectConfig, options: SetupOption
     venv_dir = layout.venv_dir
     venv_py: Optional[Path] = None
 
-    if options.create_venv:
+    if options.target == "docker":
+        return None
+
+    if options.build:
         if venv_dir.exists():
             _logger.info("Recreating venv: removing %s", venv_dir)
             _rmtree(venv_dir)
@@ -4661,7 +4665,7 @@ def _prepare_virtualenv(layout: Layout, cfg: ProjectConfig, options: SetupOption
         # Wheelhouse handling: either reuse, or rebuild from scratch.
         if options.reuse_wheelhouse:
             if not layout.wheelhouse_dir.exists() or not layout.wheelhouse_dir.is_dir():
-                raise Exception(f"--create-venv-from-wheelhouse set but wheelhouse dir not found: {layout.wheelhouse_dir}")
+                raise Exception(f"--reuse-wheelhouse set but wheelhouse dir not found: {layout.wheelhouse_dir}")
         else:
             if layout.wheelhouse_dir.exists():
                 _logger.info("Rebuilding wheelhouse: removing %s", layout.wheelhouse_dir)
@@ -4681,25 +4685,20 @@ def _prepare_virtualenv(layout: Layout, cfg: ProjectConfig, options: SetupOption
 
         if options.reuse_wheelhouse and (options.sync_odoo or options.sync_addons):
             _logger.warning(
-                "--create-venv-from-wheelhouse is set together with repo sync targets; "
+                "--reuse-wheelhouse is set together with repo sync targets; "
                 "dependency lock/wheelhouse rebuild will be skipped. "
-                "If requirements changed, re-run without --create-venv-from-wheelhouse."
+                "If requirements changed, re-run without --reuse-wheelhouse."
             )
     else:
         if options.sync_odoo or options.sync_addons:
             _logger.info(
                 "Repo sync selected, but venv/wheelhouse provisioning is disabled; "
-                "skipping venv/wheelhouse. Use --create-venv to enable."
+                "skipping venv/wheelhouse. Use --build to enable."
             )
         else:
-            if options.target == "docker":
-                _logger.info(
-                    "No repository sync target selected; Docker artifacts will use already available addon sources."
-                )
-            else:
-                _logger.info(
-                    "No sync target selected; regenerating workspace configuration only (skipping venv/repo operations)."
-                )
+            _logger.info(
+                "No sync target selected; regenerating workspace configuration only (skipping venv/repo operations)."
+            )
 
     return venv_py
 
@@ -4804,7 +4803,7 @@ def _provision_dependencies(
         req_files: list[Path],
 ) -> None:
     # Compile and install a single lock file from all synced repos + base requirements.
-    # In --create-venv-from-wheelhouse mode we skip compilation + wheel build and only install offline from existing lock/wheels.
+    # In --reuse-wheelhouse mode we skip compilation + wheel build and only install offline from existing lock/wheels.
     if venv_py is not None:
         if cfg.odoo.is_local:
             _validate_local_odoo_path(layout, cfg.odoo)
@@ -4829,18 +4828,18 @@ def _provision_dependencies(
 
             if not lock_path.exists():
                 raise Exception(
-                    f"--create-venv-from-wheelhouse set but lock file not found: {lock_path} "
+                    f"--reuse-wheelhouse set but lock file not found: {lock_path} "
                     "(expected existing wheelhouse from a previous run)"
                 )
 
             if cfg.virtualenv.constraints and not constraints_path.is_file():
                 raise Exception(
-                    f"--create-venv-from-wheelhouse and constraints set in INI but constraints file not found: {constraints_path} "
+                    f"--reuse-wheelhouse and constraints set in INI but constraints file not found: {constraints_path} "
                     "(expected existing wheelhouse from a previous run)"
                 )
             if cfg.virtualenv.build_constraints and not build_constraints_path.is_file():
                 raise Exception(
-                    f"--create-venv-from-wheelhouse and build_constraints set in INI but build_constraints file not found: {build_constraints_path} "
+                    f"--reuse-wheelhouse and build_constraints set in INI but build_constraints file not found: {build_constraints_path} "
                     "(expected existing wheelhouse from a previous run)"
                 )
 
@@ -4880,33 +4879,31 @@ def _provision_dependencies(
                 requirements_path=lock_path,
                 wheelhouse_dir=layout.wheelhouse_dir,
                 build_constraints_path=build_constraints_path,
-                clear_pip_wheel_cache=options.clear_pip_wheel_cache,
+                clear_pip_cache=options.clear_pip_cache,
             )
 
-            if options.create_venv:
-                pip_install_requirements_file(
-                    venv_python=venv_py,
-                    workspace_root=layout.root,
-                    wheelhouse_dir=layout.wheelhouse_dir,
-                    requirements_path=lock_path,
-                )
-
-        if options.create_venv:
-            # Install Odoo itself in editable mode (so local source changes are reflected).
-            _logger.info("Installing Odoo in editable mode: %s", layout.odoo_dir)
-            cmd = [
-                str(venv_py), "-m", "pip", "install",
-                "--no-deps",
-                "--no-build-isolation",
-                "-e", str(layout.odoo_dir),
-                # Legacy editable install of odoo
-                "--config-settings", "editable_mode=compat",
-            ]
-            _run_checked(
-                cmd,
-                cwd=layout.root,
-                err_msg="Failed to install Odoo in editable mode.",
+            pip_install_requirements_file(
+                venv_python=venv_py,
+                workspace_root=layout.root,
+                wheelhouse_dir=layout.wheelhouse_dir,
+                requirements_path=lock_path,
             )
+
+        # Install Odoo itself in editable mode (so local source changes are reflected).
+        _logger.info("Installing Odoo in editable mode: %s", layout.odoo_dir)
+        cmd = [
+            str(venv_py), "-m", "pip", "install",
+            "--no-deps",
+            "--no-build-isolation",
+            "-e", str(layout.odoo_dir),
+            # Legacy editable install of odoo
+            "--config-settings", "editable_mode=compat",
+        ]
+        _run_checked(
+            cmd,
+            cwd=layout.root,
+            err_msg="Failed to install Odoo in editable mode.",
+        )
 
 
 def _generate_docker_artifacts(
@@ -5108,11 +5105,11 @@ def _sync_project_impl(
 ) -> None:
     if options.target not in ("docker", "venv"):
         raise ValueError(f"Unsupported target: {options.target!r}")
-    if options.target == "docker" and (options.create_venv or options.reuse_wheelhouse or options.bundle_output is not None
-                                       or options.install_tools is not None):
+    if options.target == "docker" and (options.reuse_wheelhouse or options.bundle_output is not None
+                                       or options.clear_pip_cache or options.install_tools is not None):
         raise ValueError("venv provisioning and workspace bundles require odoo-compose venv")
-    if options.target == "venv" and options.create_docker_deploy_requested:
-        raise ValueError("--create-docker-deploy requires odoo-compose docker")
+    if options.target == "venv" and (options.create_docker_deploy_requested or options.pull):
+        raise ValueError("--pull and --create-docker-deploy require odoo-compose docker")
 
     root = (root_override or ini_path.parent).resolve()
     if root.exists() and not root.is_dir():
@@ -5150,6 +5147,17 @@ def _sync_project_impl(
     )
     _generate_native_artifacts(layout, cfg, options)
 
+    if options.target == "docker" and (options.pull or options.build):
+        compose = _workspace_docker_command() + ["compose"]
+        if options.pull:
+            command = compose + ["pull", "--ignore-buildable", "--policy", "always"]
+            _logger.info("Pulling Docker images: %s", _format_cmd(command))
+            _run_checked(command, cwd=layout.root, err_msg="Failed to pull Docker images.", stream_output=True)
+        if options.build:
+            command = compose + ["build"] + (["--pull"] if options.pull else [])
+            _logger.info("Building Docker images: %s", _format_cmd(command))
+            _run_checked(command, cwd=layout.root, err_msg="Failed to build Docker images.", stream_output=True)
+
     bundle_created: Optional[Path] = None
     if options.bundle_output is not None:
         bundle_created = create_workspace_bundle(
@@ -5185,8 +5193,8 @@ def sync_project(
         sync_addons: bool,
         root_override: Optional[Path] = None,
         reuse_wheelhouse: bool = False,
-        create_venv: bool = False,
-        clear_pip_wheel_cache: bool = False,
+        build: bool = False,
+        clear_pip_cache: bool = False,
         no_configs: bool = False,
         no_data_dir: bool = False,
         target: str = "docker",
@@ -5203,18 +5211,22 @@ def sync_project(
         source_snapshot_ready: bool = False,
         path_variables: Optional[dict[str, str]] = None,
         install_tools: Optional[dict[str, str]] = None,
+        pull: bool = False,
 ) -> None:
     # CLI sources are already materialized, including overrides. Applying them
     # again could rebind ${project} or ${cwd} against the effective INI.
     original_vars_overrides, original_ini_overrides = vars_overrides, ini_overrides
     if source_snapshot_ready:
         vars_overrides = ini_overrides = None
+    # A portable bundle is only produced after a successful runtime build.
+    build = build or bundle_output is not None
     options = SetupOptions(
         sync_odoo=sync_odoo,
         sync_addons=sync_addons,
         reuse_wheelhouse=reuse_wheelhouse,
-        create_venv=create_venv,
-        clear_pip_wheel_cache=clear_pip_wheel_cache,
+        build=build,
+        pull=pull,
+        clear_pip_cache=clear_pip_cache,
         no_configs=no_configs,
         no_data_dir=no_data_dir,
         target=target,
@@ -5296,13 +5308,14 @@ def sync_project(
             "sync_odoo": sync_odoo,
             "sync_addons": sync_addons,
             "reuse_wheelhouse": reuse_wheelhouse,
-            "create_venv": create_venv,
-            "clear_pip_wheel_cache": clear_pip_wheel_cache,
+            "build": build,
+            "pull": pull,
+            "clear_pip_cache": clear_pip_cache,
             "no_configs": no_configs,
             "no_data_dir": no_data_dir,
             "target": target,
             "create_docker_deploy": create_docker_deploy_requested,
-            "create_bundle": str(bundle_output) if bundle_output is not None else None,
+            "build_bundle": str(bundle_output) if bundle_output is not None else None,
             "allow_dirty_bundle": allow_dirty_bundle,
             "install_tools": install_tools,
         },
@@ -6044,7 +6057,7 @@ def build_parser(
                       "\nExamples:\n"
                       "  odoo-compose venv init ./my-project\n"
                       "  odoo-compose docker setup --sync\n"
-                      "  odoo-compose venv setup --sync --create-venv\n"
+                      "  odoo-compose venv setup --sync --build\n"
                       "  odoo-compose completion bash\n"
                       "\nUse 'odoo-compose <docker|venv> COMMAND --help' for command help.\n")
         else:
@@ -6064,7 +6077,8 @@ def build_parser(
         epilog = """Create or update an Odoo Docker workspace.
 
 Examples:
-  odoo-compose docker setup --sync
+  odoo-compose docker setup --sync --build
+  odoo-compose docker setup --pull --build
   odoo-compose docker setup --sync --create-docker-deploy
   odoo-compose docker setup ./odoo-project.ini --show-last-run
 """
@@ -6073,10 +6087,10 @@ Examples:
 The virtual environment is recreated only when explicitly requested.
 
 Examples:
-  odoo-compose venv setup --sync --create-venv
-  odoo-compose venv setup workspace --sync --create-venv
-  odoo-compose venv setup base.ini -i addons.ini --sync --create-venv
-  odoo-compose venv setup --create-from-bundle ./workspace-bundle.zip --root ./restored
+  odoo-compose venv setup --sync --build
+  odoo-compose venv setup workspace --sync --build
+  odoo-compose venv setup base.ini -i addons.ini --sync --build
+  odoo-compose venv setup --restore-bundle ./workspace-bundle.zip --root ./restored
 """
 
     parser = argparse.ArgumentParser(
@@ -6103,15 +6117,19 @@ Examples:
     sync_group.add_argument("--sync-addons", dest="addons", action="store_true", help="Sync only addon repositories")
     sync_group.add_argument("--sync-all", dest="all", action="store_true", help="Sync Odoo + addons")
 
-    # Keep the Namespace shape compatible with the shared provisioning code,
-    # even though the two commands expose different CLI options.
+    parser.add_argument(
+        "--build", action="store_true",
+        help=("Build Docker images without starting services." if target == "docker" else
+              "Recreate ROOT/venv and rebuild the wheelhouse."),
+    )
+    # Shared provisioning options not exposed by both workflows.
     parser.set_defaults(
-        create_venv=False,
-        create_venv_from_wheelhouse=False,
-        clear_pip_wheel_cache=False,
-        create_bundle=None,
+        pull=False,
+        reuse_wheelhouse=False,
+        clear_pip_cache=False,
+        build_bundle=None,
         allow_dirty_bundle=False,
-        create_from_bundle=None,
+        restore_bundle=None,
         create_docker_deploy=False,
         no_configs=False,
     )
@@ -6122,35 +6140,26 @@ Examples:
             help="Install tools into ROOT/bin (Mailpit and Restic if no names are given); optionally specify a version or latest.",
         )
         parser.add_argument(
-            "--create-venv",
+            "--reuse-wheelhouse",
             action="store_true",
             help=(
-                "odoo-compose venv only: force recreation of ROOT/venv and refresh wheelhouse. "
-                "If ROOT/venv already exists, it is deleted and created again. "
+                "Use the existing ROOT/wheelhouse instead of rebuilding it; requires --build or --build-bundle."
             ),
         )
         parser.add_argument(
-            "--create-venv-from-wheelhouse",
+            "--clear-pip-cache",
             action="store_true",
-            help=(
-                "Offline deployment helper: recreate ROOT/venv from existing ROOT/wheelhouse, then install strictly offline. "
-                "Useful after copying a prepared workspace to a target machine without internet access."
-            ),
-        )
-        parser.add_argument(
-            "--clear-pip-wheel-cache",
-            action="store_true",
-            help="Remove all items from the pip's wheel cache.",
+            help="Clear pip cache before rebuilding the wheelhouse.",
         )
 
         parser.add_argument(
-            "--create-bundle",
+            "--build-bundle",
             nargs="?",
             const="",
             default=None,
             metavar="BUNDLE",
             help=(
-                "Create a portable ZIP containing Odoo sources, configured addon sources, "
+                "Build the virtualenv, then create a portable ZIP containing Odoo sources, configured addon sources, "
                 "a sanitized project INI, and the offline wheelhouse. When BUNDLE is omitted, "
                 "write ROOT/bundles/ROOT-NAME-bundle.zip."
             ),
@@ -6159,12 +6168,12 @@ Examples:
             "--allow-dirty-bundle",
             action="store_true",
             help=(
-                "Allow --create-bundle to snapshot Git repositories with uncommitted changes. "
+                "Allow --build-bundle to snapshot Git repositories with uncommitted changes. "
                 "The dirty state is recorded in the bundle manifest."
             ),
         )
         parser.add_argument(
-            "--create-from-bundle",
+            "--restore-bundle",
             metavar="BUNDLE",
             default=None,
             help=(
@@ -6185,6 +6194,10 @@ Examples:
             help="Do not generate odoo data folder.",
         )
     else:
+        parser.add_argument(
+            "--pull", action="store_true",
+            help="Refresh non-buildable service images; with --build, also refresh base images.",
+        )
         parser.add_argument(
             "--create-docker-deploy",
             action="store_true",
@@ -7454,7 +7467,7 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
         conf = Layout.from_root(root).conf_path
         # Native up requires a provisioned environment. Never recreate the venv.
         if not (_venv_executable(root / "venv", "python")).is_file():
-            raise _WorkspaceOperationError("native virtualenv not found; run setup odoo-project.ini --create-venv first")
+            raise _WorkspaceOperationError("native virtualenv not found; run setup odoo-project.ini --build first")
         sync_project(ini, sync_odoo=False, sync_addons=False, root_override=root,
                      target="venv", no_provisioning_log=True)
         if running and state.get("config_sha256") == _sha256_file(conf):
@@ -7539,12 +7552,12 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         '    esac',
         '    case "$prev" in',
         '        -r|--root) mapfile -t COMPREPLY < <(compgen -d -- "$cur"); compopt -o filenames 2>/dev/null || true; return ;;',
-        '        --create-bundle)',
+        '        --build-bundle)',
         '            if [[ "$cur" != -* ]]; then',
         '                mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
         '                compopt -o filenames 2>/dev/null || true; return',
         '            fi ;;',
-        '        --create-from-bundle|-i|--include)',
+        '        --restore-bundle|-i|--include)',
         '            mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
         '            compopt -o filenames 2>/dev/null || true; return ;;',
         '        -e|--extra-var|-S|--set) return ;;',
@@ -7631,8 +7644,8 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '    esac',
         '    case "${words[CURRENT-1]}" in',
         '        -r|--root) _files -/; return ;;',
-        '        --create-bundle) [[ "$PREFIX" != -* ]] && _files && return ;;',
-        '        --create-from-bundle|-i|--include) _files; return ;;',
+        '        --build-bundle) [[ "$PREFIX" != -* ]] && _files && return ;;',
+        '        --restore-bundle|-i|--include) _files; return ;;',
         '        -e|--extra-var|-S|--set) return ;;',
         '    esac',
         '    if [[ "$PREFIX" == -* ]]; then',
@@ -7698,7 +7711,7 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
                 if kind == 'directory':
                     extra = " -r -a '(__fish_complete_directories)'"
                 elif kind == 'file':
-                    extra = ' -F' if opt == '--create-bundle' else ' -r -F'
+                    extra = ' -F' if opt == '--build-bundle' else ' -r -F'
                 elif opt in ('--set', '-S', '--extra-var', '-e'):
                     extra = ' -r -f'
                 else:
@@ -7745,9 +7758,9 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        $candidates = $shells',
         '    } elseif ($previous -in @("-r", "--root")) {',
         '        $pathType = "directory"',
-        '    } elseif ($previous -eq "--create-bundle" -and -not $wordToComplete.StartsWith("-")) {',
+        '    } elseif ($previous -eq "--build-bundle" -and -not $wordToComplete.StartsWith("-")) {',
         '        $pathType = "file"',
-        '    } elseif ($previous -in @("--create-from-bundle", "-i", "--include")) {',
+        '    } elseif ($previous -in @("--restore-bundle", "-i", "--include")) {',
         '        $pathType = "file"',
         '    } elseif ($previous -in @("-S", "--set", "-e", "--extra-var")) {',
         '        return',
@@ -7842,7 +7855,7 @@ def _run_completion_cli(args: list[str]) -> int:
 
 def _render_project_readme(version: str, target: str) -> str:
     """Render the shared repository template with workflow-specific instructions."""
-    setup_flags = "--sync --create-venv" if target == "venv" else "--sync"
+    setup_flags = "--sync --build" if target == "venv" else "--sync"
     if target == "venv":
         requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
 and the PostgreSQL server and client tools. PostgreSQL must be running
@@ -7855,7 +7868,7 @@ never commit real secrets.
 Run the following commands from the repository root:
 
 ```bash
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup --sync --build
 odoo-compose venv run
 ```
 
@@ -7870,7 +7883,7 @@ Optionally install Mailpit and Restic into `workspace/bin/` with
 Synchronize Git sources and recreate the virtualenv:
 
 ```bash
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup --sync --build
 ```
 
 Start Odoo in the foreground:
@@ -7882,7 +7895,7 @@ odoo-compose venv run
 Press `Ctrl+C` in the running terminal to stop Odoo. To restart it, stop it
 and run the same command again."""
         dependency_update = ("After changing Python dependencies or adding addon sources, stop Odoo and\n"
-                             "run `setup --sync --create-venv` again, including any desired local layers.")
+                             "run `setup --sync --build` again, including any desired local layers.")
         restore = """Stop Odoo with `Ctrl+C` in its running terminal before restoring its database
 and filestore:
 
@@ -8465,12 +8478,14 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
     if install_tools is not None and getattr(args, "show_last_run", False):
         parser.error("--install-tools cannot be combined with --show-last-run.")
 
-    if bool(getattr(args, 'show_last_run', False)) and getattr(args, 'create_from_bundle', None):
-        parser.error("--create-from-bundle cannot be used together with --show-last-run.")
-    if bool(getattr(args, 'show_last_run', False)) and getattr(args, 'create_bundle', None) is not None:
-        parser.error("--create-bundle cannot be used together with --show-last-run.")
+    if bool(getattr(args, 'show_last_run', False)) and getattr(args, 'restore_bundle', None):
+        parser.error("--restore-bundle cannot be used together with --show-last-run.")
+    if bool(getattr(args, 'show_last_run', False)) and getattr(args, 'build_bundle', None) is not None:
+        parser.error("--build-bundle cannot be used together with --show-last-run.")
 
     if bool(getattr(args, 'show_last_run', False)):
+        if args.build or args.pull or args.reuse_wheelhouse or args.clear_pip_cache:
+            parser.error("Build and pull options cannot be combined with --show-last-run.")
         root = _root_for_show_last_run(parser, args)
         try:
             _show_last_run(root)
@@ -8479,20 +8494,24 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             raise SystemExit(1)
         return
 
-    clear_pip_wheel_cache = bool(getattr(args, 'clear_pip_wheel_cache', False))
-    create_venv_from_wheelhouse = bool(getattr(args, 'create_venv_from_wheelhouse', False))
-    reuse_wheelhouse = create_venv_from_wheelhouse
-    create_venv = bool(getattr(args, 'create_venv', False)) or create_venv_from_wheelhouse
+    clear_pip_cache = bool(args.clear_pip_cache)
+    reuse_wheelhouse = bool(args.reuse_wheelhouse)
+    build = bool(args.build)
+    pull = bool(args.pull)
     no_configs = bool(getattr(args, 'no_configs', False))
     no_data_dir = bool(getattr(args, 'no_data_dir', False))
     create_docker_deploy_requested = bool(getattr(args, 'create_docker_deploy', False))
     no_provisioning_log = bool(getattr(args, 'no_provisioning_log', False))
-    create_bundle_raw = getattr(args, 'create_bundle', None)
-    create_from_bundle_raw = getattr(args, 'create_from_bundle', None)
+    build_bundle_raw = getattr(args, 'build_bundle', None)
+    restore_bundle_raw = getattr(args, 'restore_bundle', None)
     allow_dirty_bundle = bool(getattr(args, 'allow_dirty_bundle', False))
 
-    if allow_dirty_bundle and create_bundle_raw is None:
-        parser.error("--allow-dirty-bundle requires --create-bundle.")
+    if allow_dirty_bundle and build_bundle_raw is None:
+        parser.error("--allow-dirty-bundle requires --build-bundle.")
+    if reuse_wheelhouse and not (build or build_bundle_raw is not None):
+        parser.error("--reuse-wheelhouse requires --build or --build-bundle.")
+    if clear_pip_cache and (reuse_wheelhouse or not (build or build_bundle_raw is not None)):
+        parser.error("--clear-pip-cache requires a wheelhouse rebuild.")
 
     try:
         vars_overrides = _parse_cli_vars(getattr(args, 'extra_vars', []) or [])
@@ -8500,11 +8519,11 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
     except Exception as e:
         parser.error(_redact_url_secret(str(e)))
 
-    if create_from_bundle_raw:
+    if restore_bundle_raw:
         non_config_sections = sorted(section for section in ini_overrides if section != "config")
         if non_config_sections:
             parser.error(
-                "--create-from-bundle only allows --set overrides in [config]; "
+                "--restore-bundle only allows --set overrides in [config]; "
                 "unsupported sections: " + ", ".join(non_config_sections)
             )
 
@@ -8514,7 +8533,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         override_targets = [f"{section}:{key}" for section, options in ini_overrides.items() for key in options]
         _logger.info('CLI INI overrides enabled for keys: %s', ', '.join(sorted(override_targets)))
 
-    if create_from_bundle_raw:
+    if restore_bundle_raw:
         conflicting_options: list[str] = []
         if (args.ini or "").strip():
             conflicting_options.append("ROOT|INI")
@@ -8522,21 +8541,23 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             conflicting_options.append("--include")
         if args.sync or args.all or args.odoo or args.addons:
             conflicting_options.append("--sync*")
-        if bool(getattr(args, 'create_venv', False)) or create_venv_from_wheelhouse:
-            conflicting_options.append("--create-venv*")
-        if clear_pip_wheel_cache:
-            conflicting_options.append("--clear-pip-wheel-cache")
+        if build:
+            conflicting_options.append("--build")
+        if reuse_wheelhouse:
+            conflicting_options.append("--reuse-wheelhouse")
+        if clear_pip_cache:
+            conflicting_options.append("--clear-pip-cache")
         if install_tools is not None:
             conflicting_options.append("--install-tools")
         if create_docker_deploy_requested:
             conflicting_options.append("--create-docker-deploy")
-        if create_bundle_raw is not None:
-            conflicting_options.append("--create-bundle")
+        if build_bundle_raw is not None:
+            conflicting_options.append("--build-bundle")
         if allow_dirty_bundle:
             conflicting_options.append("--allow-dirty-bundle")
         if conflicting_options:
             parser.error(
-                "--create-from-bundle cannot be combined with: "
+                "--restore-bundle cannot be combined with: "
                 + ", ".join(conflicting_options)
             )
 
@@ -8549,7 +8570,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
                 bundle_root = Path.cwd().absolute()
             _log_workspace_root(bundle_root, "current working directory")
 
-        bundle_path = Path(create_from_bundle_raw).expanduser()
+        bundle_path = Path(restore_bundle_raw).expanduser()
         if not bundle_path.is_absolute():
             bundle_path = Path.cwd() / bundle_path
 
@@ -8565,8 +8586,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
                 sync_addons=False,
                 root_override=bundle_root,
                 reuse_wheelhouse=True,
-                create_venv=True,
-                clear_pip_wheel_cache=False,
+                build=True,
+                clear_pip_cache=False,
                 no_configs=no_configs,
                 no_data_dir=no_data_dir,
                 # Bundle import is the offline deployment path. Local-development
@@ -8601,8 +8622,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
 
     workspace_root = (root_override or ini_path.parent).resolve()
     bundle_output = (
-        _resolve_bundle_output(create_bundle_raw, workspace_root)
-        if create_bundle_raw is not None
+        _resolve_bundle_output(build_bundle_raw, workspace_root)
+        if build_bundle_raw is not None
         else None
     )
 
@@ -8613,8 +8634,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             sync_addons=sync_addons,
             root_override=root_override,
             reuse_wheelhouse=reuse_wheelhouse,
-            create_venv=create_venv,
-            clear_pip_wheel_cache=clear_pip_wheel_cache,
+            build=build,
+            clear_pip_cache=clear_pip_cache,
             no_configs=no_configs,
             no_data_dir=no_data_dir,
             target=target,
@@ -8631,6 +8652,7 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
             source_snapshot_ready=source_snapshot_ready,
             path_variables=path_variables,
             install_tools=install_tools,
+            pull=pull,
         )
     except Exception as e:
         _logger.error(f'{e}')

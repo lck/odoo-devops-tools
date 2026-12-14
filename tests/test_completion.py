@@ -56,10 +56,12 @@ class GeneratedCompletions(WorkspaceTest):
           [[ " ${COMPREPLY[*]} " != *' --name '* ]]
           COMP_WORDS=(odoo-compose docker setup --cre); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --create-docker-deploy '* ]]
-          [[ " ${COMPREPLY[*]} " != *' --create-venv '* ]]
-          COMP_WORDS=(odoo-compose venv setup --cre); COMP_CWORD=3; _odoo_compose_completion
-          [[ " ${COMPREPLY[*]} " == *' --create-venv '* ]]
-          [[ " ${COMPREPLY[*]} " != *' --create-docker-deploy '* ]]
+          COMP_WORDS=(odoo-compose docker setup --bu); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --build '* ]]
+          [[ " ${COMPREPLY[*]} " != *' --build-bundle '* ]]
+          COMP_WORDS=(odoo-compose venv setup --bu); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --build '* ]]
+          [[ " ${COMPREPLY[*]} " == *' --build-bundle '* ]]
           COMP_WORDS=(odoo-compose venv setup --inst); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' --install-tools '* ]]
           COMP_WORDS=(odoo-compose docker setup --inst); COMP_CWORD=3; _odoo_compose_completion
@@ -83,9 +85,9 @@ class GeneratedCompletions(WorkspaceTest):
             if shell == "fish":
                 text = ok(run("fish", "-c", f"source '{script}'; complete -C 'odoo-compose do'"))
                 self.assertIn("docker", text)
-                text = ok(run("fish", "-c", f"source '{script}'; complete -C 'odoo-compose venv setup --cre'"))
-                self.assertIn("--create-venv", text)
-                self.assertNotIn("--create-docker-deploy", text)
+                text = ok(run("fish", "-c", f"source '{script}'; complete -C 'odoo-compose venv setup --bu'"))
+                self.assertIn("--build", text)
+                self.assertIn("--build-bundle", text)
 
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_powershell_completion(self):
@@ -97,7 +99,8 @@ class GeneratedCompletions(WorkspaceTest):
           $cases = @(
             @('odoo-compose do', 'docker'),
             @('odoo-compose venv se', 'setup'),
-            @('odoo-compose venv setup --cre', '--create-venv'),
+            @('odoo-compose venv setup --bu', '--build-bundle'),
+            @('odoo-compose docker setup --bu', '--build'),
             @('odoo-compose docker setup --cre', '--create-docker-deploy')
           )
           foreach ($case in $cases) {

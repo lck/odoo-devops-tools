@@ -83,7 +83,7 @@ def native(root: Path):
     ini = write_ini(root / "project.ini")
     ws = root / "native"
     ws.mkdir()
-    e2e_cli("venv", "setup", ini, "--root", ws, "--sync-all", "--create-venv")
+    e2e_cli("venv", "setup", ini, "--root", ws, "--sync-all", "--build")
     require(ws / "odoo/odoo-bin")
     require(ws / "odoo-addons/oca-web/.git")
     require(ws / "odoo-addons/oca-helpdesk/.git")
@@ -473,3 +473,80 @@ def test_install_tool_rejects_unverified_release(tmp_path, monkeypatch):
             odt._install_native_tools(layout, {"mailpit": "1.31.3"})
         download.assert_not_called()
     assert not list(layout.bin_dir.iterdir())
+
+
+@pytest.mark.parametrize("flags, reuse, bundle, clear_cache, fail_install", [
+    (["--build"], False, False, False, False),
+    (["--build", "--reuse-wheelhouse"], True, False, False, False),
+    (["--build-bundle"], False, True, False, False),
+    (["--build-bundle", "--reuse-wheelhouse"], True, True, False, False),
+    (["--build", "--build-bundle", "--clear-pip-cache"], False, True, True, False),
+    (["--build", "--build-bundle", "--reuse-wheelhouse"], True, True, False, False),
+    (["--build-bundle"], False, True, False, True),
+])
+def test_setup_build_and_bundle(tmp_path, flags, reuse, bundle, clear_cache, fail_install):
+    ini = tmp_path / "odoo-project.ini"
+    ini.write_text(DEFAULT_INI)
+    layout = odt.Layout.from_root(tmp_path)
+    layout.odoo_dir.mkdir()
+    (layout.odoo_dir / "requirements.txt").write_text("example==1\n")
+    layout.venv_dir.mkdir()
+    old_venv = layout.venv_dir / "old"
+    old_venv.touch()
+    layout.wheelhouse_dir.mkdir()
+    old_wheel = layout.wheelhouse_dir / "existing.whl"
+    old_wheel.touch()
+    lock = layout.wheelhouse_dir / "all-requirements.lock.txt"
+    lock.write_text("example==1\n")
+    events = []
+
+    def create_venv(**kwargs):
+        assert not old_venv.exists()
+        assert kwargs["reuse_wheelhouse"] == reuse
+        executable = odt._venv_executable(layout.venv_dir, "python")
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        events.append("venv")
+
+    def compile_lock(**kwargs):
+        kwargs["output_lock_path"].write_text("example==1\n")
+        events.append("lock")
+
+    def wheelhouse(**kwargs):
+        assert kwargs["clear_pip_cache"] == clear_cache
+        assert not old_wheel.exists()
+        (layout.wheelhouse_dir / "new.whl").touch()
+        events.append("wheelhouse")
+
+    def install(**kwargs):
+        assert kwargs["requirements_path"] == lock
+        events.append("install")
+        if fail_install:
+            raise RuntimeError("installation failed")
+
+    def editable(cmd, **kwargs):
+        assert "-e" in cmd and str(layout.odoo_dir) in cmd
+        events.append("editable")
+
+    def package(**kwargs):
+        events.append("bundle")
+        return kwargs["output_path"]
+
+    with patch.object(odt, "require_venv", side_effect=create_venv), \
+            patch.object(odt, "compile_all_requirements_lock", side_effect=compile_lock), \
+            patch.object(odt, "build_wheelhouse_from_requirements", side_effect=wheelhouse), \
+            patch.object(odt, "pip_install_requirements_file", side_effect=install), \
+            patch.object(odt, "_run_checked", side_effect=editable), \
+            patch.object(odt, "create_workspace_bundle", side_effect=package):
+        args = [str(ini), "--no-provisioning-log", *flags]
+        if fail_install:
+            with pytest.raises(SystemExit) as exc:
+                odt._run_setup_cli("venv", args, "odoo-compose venv", flags)
+            assert exc.value.code == 1
+        else:
+            odt._run_setup_cli("venv", args, "odoo-compose venv", flags)
+    expected = ["venv"] + ([] if reuse else ["lock", "wheelhouse"]) + ["install"]
+    if not fail_install:
+        expected += ["editable"] + (["bundle"] if bundle else [])
+    assert events == expected
+    assert old_wheel.exists() == reuse

@@ -608,3 +608,41 @@ def docker_source(root: Path):
 def test_real_docker_workspace_source(linux_docker):
     """Build and run Odoo from workspace sources."""
     run_scenario(docker_source)
+
+
+@pytest.mark.parametrize("flags, expected", [
+    ([], []),
+    (["--build"], [["build"]]),
+    (["--pull"], [["pull", "--ignore-buildable", "--policy", "always"]]),
+    (["--pull", "--build"], [["pull", "--ignore-buildable", "--policy", "always"], ["build", "--pull"]]),
+])
+def test_setup_build_and_pull(tmp_path, flags, expected):
+    ini = tmp_path / "odoo-project.ini"
+    ini.write_text(DEFAULT_INI)
+    commands = []
+
+    def execute(command, *, cwd, **kwargs):
+        assert cwd == tmp_path
+        assert (cwd / "compose.yaml").is_file()
+        commands.append(command)
+
+    with patch.object(odt, "_workspace_docker_command", return_value=["docker"]), \
+            patch.object(odt, "_run_checked", side_effect=execute), \
+            patch.object(odt, "require_venv") as native:
+        odt._run_setup_cli("docker", [str(ini), *flags], "odoo-compose docker", flags)
+    assert commands == [["docker", "compose", *cmd] for cmd in expected]
+    native.assert_not_called()
+    assert not (tmp_path / "venv").exists()
+
+
+def test_setup_pull_failure_skips_build(tmp_path):
+    ini = tmp_path / "odoo-project.ini"
+    ini.write_text(DEFAULT_INI)
+    flags = ["--pull", "--build"]
+    with patch.object(odt, "_workspace_docker_command", return_value=["docker"]), \
+            patch.object(odt, "_run_checked", side_effect=RuntimeError("pull failed")) as execute:
+        with pytest.raises(SystemExit) as exc:
+            odt._run_setup_cli("docker", [str(ini), *flags], "odoo-compose docker", flags)
+    assert exc.value.code == 1
+    assert execute.call_count == 1
+    assert execute.call_args.args[0] == ["docker", "compose", "pull", "--ignore-buildable", "--policy", "always"]

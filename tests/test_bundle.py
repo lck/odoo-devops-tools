@@ -46,12 +46,12 @@ def bundle(root: Path):
     ini = write_ini(root / "project.ini")
     source = root / "source"
     source.mkdir()
-    e2e_cli("venv", "setup", ini, "--root", source, "--sync-all", "--create-venv")
+    e2e_cli("venv", "setup", ini, "--root", source, "--sync-all", "--build")
     (source / "odoo-addons/oca-web/odt-bundle-dirty-marker.txt").write_text("dirty")
-    e2e_cli("venv", "setup", ini, "--root", source, "--create-bundle", expect_failure=True)
+    e2e_cli("venv", "setup", ini, "--root", source, "--build-bundle", "--reuse-wheelhouse", expect_failure=True)
     expected = source / "bundles/source-bundle.zip"
     assert not expected.exists(), "Dirty bundle must be rejected"
-    e2e_cli("venv", "setup", ini, "--root", source, "--create-bundle", "--allow-dirty-bundle")
+    e2e_cli("venv", "setup", ini, "--root", source, "--build-bundle", "--reuse-wheelhouse", "--allow-dirty-bundle")
     require(expected)
     verify_bundle(expected)
     artifact = root / "bundle.zip"
@@ -63,13 +63,13 @@ def bundle(root: Path):
             if member.filename == "odoo-project.ini":
                 content += b"\n# modified after checksum\n"
             out.writestr(member, content)
-    e2e_cli("venv", "setup", "--root", root / "tampered", "--create-from-bundle", tampered, expect_failure=True, env={"UV_OFFLINE": "1"})
+    e2e_cli("venv", "setup", "--root", root / "tampered", "--restore-bundle", tampered, expect_failure=True, env={"UV_OFFLINE": "1"})
     assert not list((root / "tampered").iterdir()), "Tampered archive left workspace files"
 
     # Delete checkout to prove the bundle is self-contained. uv must not access the network.
     shutil.rmtree(source)
     restored = root / "restored"
-    e2e_cli("venv", "setup", "--root", restored, "--create-from-bundle", artifact,
+    e2e_cli("venv", "setup", "--root", restored, "--restore-bundle", artifact,
         "--set", "config:db_password=odoo", "--set", "config:db_name=odoo_bundle", env={"UV_OFFLINE": "1", "PIP_NO_INDEX": "1"})
     require(restored / "odoo/odoo-bin")
     require(restored / "odoo-addons/oca-web/odt-bundle-dirty-marker.txt")

@@ -43,36 +43,34 @@ odoo-compose --help
 
 ## Quickstart
 
-This example shows how to get a standard Odoo Community environment up and running with Docker, without any custom or third-party addons.
+Create a standard Odoo Community environment with either Docker or a native Python virtual environment.
 
-With Docker running, initialize a new Odoo project:
+**Docker** (with Docker running):
 
 ```bash
 odoo-compose docker init my-project
 cd my-project
+odoo-compose docker setup --sync --build
+odoo-compose docker up
 ```
 
-Provision the workspace:
+**Venv** (with PostgreSQL running and a database user configured):
 
 ```bash
-odoo-compose docker setup --sync
+odoo-compose venv init my-project
+cd my-project
+# Check the PostgreSQL settings in odoo-project.ini before setup.
+odoo-compose venv setup --sync --build
+odoo-compose venv up
 ```
 
-Build the Docker images and start Odoo:
-
-```bash
-odoo-compose docker up --build
-```
+In both workflows, `init` creates the project, `setup --sync --build` prepares the workspace, and `up` starts Odoo.
 
 Open [http://localhost:8069](http://localhost:8069) and create your first Odoo database.
 
-To stop the environment:
+To stop the environment, use `odoo-compose docker down` or `odoo-compose venv down`.
 
-```bash
-odoo-compose docker down
-```
-
-For native development without Docker, see [Native development with venv](#2-native-development-with-venv).
+For more details, see [Docker workflow](#1-docker-workflow) and [Native development with venv](#2-native-development-with-venv).
 
 ## Shell autocompletion
 
@@ -251,23 +249,13 @@ For all available addon source settings, see the [addon source reference](#addon
 
 ## 1. Docker workflow
 
-With Docker running, create the project:
+With Docker running, create the project, prepare the workspace and start Odoo:
 
 ```bash
 odoo-compose docker init my-project
 cd my-project
-```
-
-Provision the workspace:
-
-```bash
-odoo-compose docker setup --sync
-```
-
-Build the Docker images and start Odoo:
-
-```bash
-odoo-compose docker up --build
+odoo-compose docker setup --sync --build
+odoo-compose docker up
 ```
 
 Docker Compose runs both Odoo and PostgreSQL for you. Open [http://localhost:8069](http://localhost:8069) to access Odoo, or use [`down`](#down) to stop the environment.
@@ -281,14 +269,14 @@ odoo-compose docker run -i base --without-demo=all --stop-after-init
 To use your own local settings when setting up the workspace:
 
 ```bash
-odoo-compose docker setup -i odoo-project-local.ini --sync
+odoo-compose docker setup -i odoo-project-local.ini --sync --build
 ```
 
 By default, Docker services restart automatically with `restart: unless-stopped`. If you do not want your development environment to start again after restarting your machine or Docker, set `restart = no` in `[docker]`, or change the effective configuration directly:
 
 ```bash
-odoo-compose docker setup workspace --set docker:restart=no
-odoo-compose docker up --build
+odoo-compose docker setup workspace --build --set docker:restart=no
+odoo-compose docker up
 ```
 
 ### 1.1. Adding extra addons
@@ -296,8 +284,8 @@ odoo-compose docker up --build
 Add the new addon sources to `odoo-project.ini` (see [Addon sources](#addon-sources)). Apply the changes and rebuild the image so the new Python dependencies are available:
 
 ```bash
-odoo-compose docker setup --sync
-odoo-compose docker up --build
+odoo-compose docker setup --sync --build
+odoo-compose docker up
 ```
 
 Your addon files are mounted directly into the container. `--sync` updates only Git-managed sources. Install the new modules and update them as you continue working:
@@ -322,8 +310,8 @@ odoo_source = workspace
 ```
 
 ```bash
-odoo-compose docker setup --sync
-odoo-compose docker up --build
+odoo-compose docker setup --sync --build
+odoo-compose docker up
 ```
 
 The workspace Odoo source is mounted read-only at `/opt/odoo`. The generated image removes the original Odoo Python source from the base image but keeps its installed dependencies.
@@ -391,16 +379,16 @@ cd my-project
 Check the PostgreSQL settings in the generated `odoo-project.ini` before setting up the workspace. Make sure PostgreSQL is running and your database user exists. Keep real credentials in your ignored `odoo-project-local.ini`.
 
 ```bash
-odoo-compose venv setup --sync --create-venv
-odoo-compose venv run
+odoo-compose venv setup --sync --build
+odoo-compose venv up
 ```
 
-Odoo runs in the foreground using `workspace/odoo-configs/odoo-server.conf`. Open [http://localhost:8069](http://localhost:8069) to access it, and press Ctrl+C when you want to stop it.
+Odoo runs in the background using `workspace/odoo-configs/odoo-server.conf`. Open [http://localhost:8069](http://localhost:8069) to access it, or use [`down`](#down) to stop it. To run Odoo in the foreground instead, use [`run`](#run) and press Ctrl+C to stop it.
 
 To use your own local settings when setting up the workspace:
 
 ```bash
-odoo-compose venv setup -i odoo-project-local.ini --sync --create-venv
+odoo-compose venv setup -i odoo-project-local.ini --sync --build
 ```
 
 ### 2.1. Adding extra addons
@@ -408,7 +396,7 @@ odoo-compose venv setup -i odoo-project-local.ini --sync --create-venv
 Add the new addon sources to `odoo-project.ini` (see [Addon sources](#addon-sources)). Apply the changes and recreate the virtual environment so the new Python dependencies are installed:
 
 ```bash
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup --sync --build
 ```
 
 Install the new modules and update them as you continue working:
@@ -433,7 +421,7 @@ python_version = 3.11
 Stop Odoo and recreate the virtual environment:
 
 ```bash
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup --sync --build
 ```
 
 ---
@@ -481,11 +469,11 @@ After changing dependencies, apply your configuration again (including any local
 
 ```bash
 # Docker
-odoo-compose docker setup --sync
-odoo-compose docker up --build
+odoo-compose docker setup --sync --build
+odoo-compose docker up
 
 # Native (stop Odoo first)
-odoo-compose venv setup --sync --create-venv
+odoo-compose venv setup --sync --build
 ```
 
 ---
@@ -509,13 +497,15 @@ The bundle does not include the virtualenv, data, backups, logs, generated files
 On a machine with internet access, prepare the workspace and create a bundle. Include local overrides if needed:
 
 ```bash
-odoo-compose venv setup --sync --create-venv --create-bundle
+odoo-compose venv setup --sync --build-bundle
 ```
+
+The bundle is created only after a successful virtualenv build. Add `--reuse-wheelhouse` to rebuild the virtualenv from existing wheels without rebuilding the wheelhouse.
 
 By default, the bundle is saved to `workspace/bundles/workspace-bundle.zip`. To choose another destination:
 
 ```bash
-odoo-compose venv setup --sync --create-venv --create-bundle workspace/bundles/production-bundle.zip
+odoo-compose venv setup --sync --build-bundle workspace/bundles/production-bundle.zip
 ```
 
 #### 4.1.1. Including uncommitted changes
@@ -523,7 +513,7 @@ odoo-compose venv setup --sync --create-venv --create-bundle workspace/bundles/p
 To include uncommitted changes, use `--allow-dirty-bundle` with your existing sources and omit `--sync`:
 
 ```bash
-odoo-compose venv setup --create-venv --create-bundle --allow-dirty-bundle
+odoo-compose venv setup --build-bundle --allow-dirty-bundle
 ```
 
 ### 4.2. Recreate a workspace from a bundle
@@ -533,7 +523,7 @@ Copy the ZIP to the target machine and import it into an empty workspace. The or
 Sensitive values in the bundled configuration, such as database passwords, are cleared. The `[system_parameters]` section is omitted. Provide any required settings on the target machine:
 
 ```bash
-odoo-compose venv setup --create-from-bundle production-bundle.zip \
+odoo-compose venv setup --restore-bundle production-bundle.zip \
   -r workspace \
   --set config:db_host=127.0.0.1 \
   --set config:db_name=odoo \
@@ -593,12 +583,12 @@ You can also use `odoo-compose` without installing the package. Copy `odoo_devop
 
 ```bash
 # Docker
-python odoo_compose.py docker setup odoo-project.ini --sync
-python odoo_compose.py docker up --build
+python odoo_compose.py docker setup odoo-project.ini --sync --build
+python odoo_compose.py docker up
 
 # Native
-python odoo_compose.py venv setup odoo-project.ini --sync --create-venv
-python odoo_compose.py venv run
+python odoo_compose.py venv setup odoo-project.ini --sync --build
+python odoo_compose.py venv up
 ```
 
 ---
@@ -780,22 +770,29 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 
 > **Note:** To avoid losing local work, synchronization stops if a target Git repository has uncommitted changes or commits not present on the remote branch. Commit or stash your changes, or push or reconcile your unpublished commits, before syncing.
 
+**Runtime build**
+
+<dl class="cli-reference">
+<dt><code>--build</code></dt>
+<dd><p>Build all locally buildable Docker images, or recreate <code>ROOT/venv</code> and rebuild the wheelhouse for Venv. Does not start services.</p></dd>
+<dt><code>--pull</code></dt>
+<dd><p>Refresh images of non-buildable Docker services. Combine with <code>--build</code> to refresh base images before building. Docker only.</p></dd>
+</dl>
+
 **Virtualenv, tools and bundles (Venv only)**
 
 <dl class="cli-reference">
 <dt><code>--install-tools</code> <i>[TOOL[=VERSION] ...]</i></dt>
 <dd><p>Install Mailpit and Restic into <code>ROOT/bin/</code>. Without tool names, install both in their default versions. Select individual tools, specify a version or use <code>latest</code> for the latest stable release. Existing matching versions are skipped. Downloads are verified with SHA-256 before replacing binaries.</p></dd>
-<dt><code>--create-venv</code></dt>
-<dd><p>Explicitly create or recreate <code>ROOT/venv</code> and refresh the wheelhouse. Without a virtualenv-provisioning option, the environment is not recreated.</p></dd>
-<dt><code>--create-venv-from-wheelhouse</code></dt>
-<dd><p>Recreate <code>ROOT/venv</code> offline from <code>ROOT/wheelhouse/</code> and <code>all-requirements.lock.txt</code>, without compiling dependencies or rebuilding the wheelhouse.</p></dd>
-<dt><code>--clear-pip-wheel-cache</code></dt>
-<dd><p>Remove all items from pip's wheel cache.</p></dd>
-<dt><code>--create-bundle</code> <i>[BUNDLE]</i></dt>
-<dd><p>Create a verified portable ZIP containing sources, a sanitized <code>odoo-project.ini</code> and the wheelhouse. Default output: <code>ROOT/bundles/ROOT-NAME-bundle.zip</code>. Explicit relative paths are resolved from the current directory.</p></dd>
+<dt><code>--reuse-wheelhouse</code></dt>
+<dd><p>Use the existing wheelhouse and dependency lock instead of rebuilding them. Requires <code>--build</code> or <code>--build-bundle</code>.</p></dd>
+<dt><code>--clear-pip-cache</code></dt>
+<dd><p>Clear pip cache before rebuilding the wheelhouse. Cannot be combined with <code>--reuse-wheelhouse</code>.</p></dd>
+<dt><code>--build-bundle</code> <i>[BUNDLE]</i></dt>
+<dd><p>Run a build, then create a verified portable ZIP containing sources, a sanitized <code>odoo-project.ini</code> and the wheelhouse. Default output: <code>ROOT/bundles/ROOT-NAME-bundle.zip</code>. Explicit relative paths are resolved from the current directory.</p></dd>
 <dt><code>--allow-dirty-bundle</code></dt>
 <dd><p>Allow bundle creation from repositories with uncommitted changes; otherwise dirty repositories abort the operation.</p></dd>
-<dt><code>--create-from-bundle</code> <i>BUNDLE</i></dt>
+<dt><code>--restore-bundle</code> <i>BUNDLE</i></dt>
 <dd><p>Verify and import a bundle into an empty <code>ROOT</code> and recreate the virtualenv from its wheelhouse. Does not generate Docker artifacts and cannot be combined with <code>--create-docker-deploy</code>.</p></dd>
 </dl>
 
@@ -820,14 +817,14 @@ Tools are downloaded from their official GitHub releases for Linux, macOS or Win
 
 ```bash
 # Reapply shared and local configuration:
-odoo-compose docker setup -i odoo-project-local.ini --sync
-odoo-compose venv setup -i odoo-project-local.ini --sync --create-venv
+odoo-compose docker setup -i odoo-project-local.ini --sync --build
+odoo-compose venv setup -i odoo-project-local.ini --sync --build
 
 # Reuse effective configuration:
 odoo-compose venv setup workspace --sync
 
 # Choose a different workspace:
-odoo-compose venv setup odoo-project.ini -r testing --sync --create-venv
+odoo-compose venv setup odoo-project.ini -r testing --sync --build
 
 # Provision from a remote INI:
 odoo-compose docker setup 'https://github.com/lck/odoo-devops-tools/blob/main/examples/odoo-project.ini' -r workspace
@@ -862,7 +859,7 @@ odoo-compose venv up [ROOT|INI] [-r ROOT]
 <dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select an existing workspace (overrides <code>[workspace] root</code> in the primary local INI).</p></dd>
 <dt><code>--build</code></dt>
-<dd><p>Build Docker images before starting the services (Docker only).</p></dd>
+<dd><p>Build Docker images before starting the services (Docker only). Useful during development when you want to rebuild and start in one step.</p></dd>
 <dt><code>--recreate</code></dt>
 <dd><p>Force recreation of the Odoo container, without forcing recreation of the database container (Docker only).</p></dd>
 </dl>
@@ -1584,7 +1581,7 @@ db_password = odoo
 CLI override example:
 
 ```bash
-odoo-compose venv setup odoo-project.ini --sync-all --create-venv -e branch=dev -e db=odoo_dev
+odoo-compose venv setup odoo-project.ini --sync-all --build -e branch=dev -e db=odoo_dev
 ```
 
 ### `[virtualenv]`

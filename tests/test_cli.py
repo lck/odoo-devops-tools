@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from odoo_devops_tools import odoo_compose as odt
-from tests.common import WorkspaceTest, cli, fails, ok, project, run
+from tests.common import WorkspaceTest, cli, fails, ok, project
 
 
 class CLIContract(WorkspaceTest):
@@ -27,17 +27,19 @@ class CLIContract(WorkspaceTest):
 
     def test_workflow_specific_help_and_standalone(self):
         for workflow, present, absent in (
-            ("docker", "--create-docker-deploy", "--create-venv"),
-            ("venv", "--create-venv", "--create-docker-deploy"),
+            ("docker", ("--pull", "--create-docker-deploy"),
+             ("--reuse-wheelhouse", "--build-bundle", "--restore-bundle", "--clear-pip-cache")),
+            ("venv", ("--reuse-wheelhouse", "--build-bundle", "--restore-bundle", "--clear-pip-cache"),
+             ("--pull", "--create-docker-deploy")),
         ):
             help_text = ok(cli(workflow, "setup", "--help"))
-            self.assertIn(present, help_text)
-            self.assertNotIn(absent, help_text)
+            for option in ("--build", *present):
+                self.assertIn(option, help_text)
+            for option in absent:
+                self.assertNotIn(option, help_text)
             self.assertIn("Commands:", ok(cli(workflow, "--help")))
             self.assertIn(workflow, ok(cli(workflow, "--version")))
-        self.assertIn("--create-venv", ok(cli("venv", "setup", "--help")))
         self.assertIn("--all", ok(cli("venv", "update", "--help")))
-        self.assertIn("--create-venv", ok(run(sys.executable, "-S", str(Path(__file__).resolve().parents[1] / "odoo_devops_tools/odoo_compose.py"), "venv", "setup", "--help")))
 
     def test_workspace_argument_help_is_consistent(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
@@ -74,11 +76,25 @@ class CLIContract(WorkspaceTest):
         fails(cli("venv", "setup", path, "-r", self.ws), "must refer to the same directory")
         ok(cli("venv", "setup", "-r", path, "--no-provisioning-log"))
         fails(cli("venv", "setup", base, "--sync", "--sync-addons", "--root", path))
-        fails(cli("venv", "setup", "--sync", "--create-from-bundle", "missing.zip", "--root", path))
+        fails(cli("venv", "setup", "--sync", "--restore-bundle", "missing.zip", "--root", path))
 
-    def test_invalid_docker_only_options_for_venv(self):
-        fails(cli("venv", "setup", "--root", self.ws, "--create-docker-deploy"))
-        fails(cli("docker", "setup", "--root", self.ws, "--create-venv"))
+    def test_invalid_setup_options(self):
+        for workflow, flags, error in (
+            ("venv", ["--create-docker-deploy"], "unrecognized arguments"),
+            ("docker", ["--reuse-wheelhouse"], "unrecognized arguments"),
+            ("venv", ["--pull"], "unrecognized arguments"),
+            ("venv", ["--reuse-wheelhouse"], "requires --build or --build-bundle"),
+            ("venv", ["--clear-pip-cache"], "requires a wheelhouse rebuild"),
+            ("venv", ["--build", "--reuse-wheelhouse", "--clear-pip-cache"], "requires a wheelhouse rebuild"),
+            ("venv", ["--allow-dirty-bundle"], "requires --build-bundle"),
+            ("venv", ["--restore-bundle", "x.zip", "--build"], "cannot be combined with"),
+            ("venv", ["--restore-bundle", "x.zip", "--build-bundle"], "cannot be combined with"),
+            ("docker", ["--build", "--show-last-run"], "cannot be combined with"),
+            ("docker", ["--pull", "--show-last-run"], "cannot be combined with"),
+        ):
+            with self.subTest(workflow=workflow, flags=flags):
+                fails(cli(workflow, "setup", "--root", self.ws, *flags), error)
+                self.assertEqual(list(self.ws.iterdir()), [])
 
     def test_init_creates_project_template_for_both_workflows(self):
         expected = {
