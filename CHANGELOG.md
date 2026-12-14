@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.29.0 (2026-12-14)
 
 ### Changed
 
