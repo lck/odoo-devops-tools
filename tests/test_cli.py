@@ -47,8 +47,20 @@ class CLIContract(WorkspaceTest):
             self.assertNotRegex(native_help, rf"(?m)^  {action}\s")
             fails(cli("venv", action, "--help"), "unrecognized arguments")
         for workflow in ("docker", "venv"):
-            for action in ("start", "stop"):
-                self.assertIn("SERVICE", ok(cli(workflow, action, "--help")))
+            for action, description in (
+                ("start", "in the background"),
+                ("stop", "preserving the runtime environment and data"),
+                ("run", "in the foreground"),
+                ("status", "Show the current runtime state"),
+            ):
+                with self.subTest(workflow=workflow, action=action):
+                    summary = " ".join(ok(cli(workflow, "--help")).split())
+                    help_text = " ".join(ok(cli(workflow, action, "--help")).split())
+                    self.assertIn(description, summary)
+                    self.assertIn(description, help_text)
+                    if action != "run":
+                        self.assertIn("SERVICE", help_text)
+        self.assertIn("in the background", " ".join(ok(cli("docker", "up", "--help")).split()))
 
     def test_workspace_argument_help_is_consistent(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
@@ -136,8 +148,17 @@ class CLIContract(WorkspaceTest):
                 self.assertTrue(readme.startswith("# Odoo Project\n"))
                 self.assertIn("18.0", readme)
                 self.assertIn(f"odoo-compose {workflow} test --test-tags /my_module", readme)
-                self.assertIn("odoo-compose venv run" if workflow == "venv" else
-                              "odoo-compose docker up --build", readme)
+                start = "start" if workflow == "venv" else "up"
+                self.assertIn(f"```bash\nodoo-compose {workflow} setup --sync --build\n"
+                              f"odoo-compose {workflow} {start}\n```", readme)
+                self.assertIn(f"odoo-compose {workflow} run", readme)
+                self.assertIn("foreground execution", readme.lower())
+                self.assertIn("background", readme)
+                if workflow == "docker":
+                    self.assertIn("without publishing service ports or starting dependencies", readme)
+                    self.assertNotIn("odoo-compose docker up --build", readme)
+                else:
+                    self.assertIn("configured HTTP port is available on the host", readme)
                 self.assertIn(f"odoo-compose {workflow} start", readme)
                 self.assertIn(f"odoo-compose {workflow} stop", readme)
                 if workflow == "venv":
@@ -148,8 +169,8 @@ class CLIContract(WorkspaceTest):
                 workspace = project / "workspace"
                 base = project / "odoo-project.ini"
                 original = base.read_bytes()
-                self.assertIn(f"odoo-compose {workflow} setup --sync", readme)
-                self.assertIn(f"odoo-compose {workflow} setup -i odoo-project-local.ini --sync", readme)
+                self.assertIn(f"odoo-compose {workflow} setup --sync --build", readme)
+                self.assertIn(f"odoo-compose {workflow} setup -i odoo-project-local.ini --sync --build", readme)
                 gitignore = (project / ".gitignore").read_text(encoding="utf-8")
                 self.assertIn("/odoo-project-local.ini\n/workspace/", gitignore)
                 self.assertNotIn("!/workspace/odoo-project.ini", gitignore)

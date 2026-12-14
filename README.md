@@ -971,8 +971,10 @@ odoo-compose venv status [-r ROOT] [SERVICE ...]
 
 Run Odoo in the foreground directly from the selected workspace.
 
-- [`docker run`](#run) uses a one-off container
-- [`venv run`](#run) uses the existing virtualenv and generated `odoo-server.conf`.
+- [`docker run`](#run) uses a one-off container (`docker compose run --rm --no-deps`). It does not publish service ports on the host or start dependencies. Use [`docker up`](#up) for normal browser access to Odoo.
+- [`venv run`](#run) uses the existing virtualenv and generated `odoo-server.conf`. If HTTP is enabled and the port is free, Odoo listens directly on the configured host port.
+
+PostgreSQL must already be running and accessible in both workflows. Press `Ctrl+C` to stop foreground execution. Stop any running Odoo service first if its ports or database operations would conflict.
 
 **Usage**
 

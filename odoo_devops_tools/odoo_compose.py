@@ -222,12 +222,12 @@ _ODOO_COMMANDS = ("run", "shell", "update", "test")
 _CLI_COMMANDS = (
     ("init", "Create a project repository template"),
     ("setup", "Create or update an Odoo workspace"),
-    ("up", "Create or update and start Docker containers"),
-    ("down", "Stop and remove Docker containers (keep data)"),
-    ("start", "Start services"),
-    ("stop", "Stop services"),
-    ("status", "Show the Odoo runtime status"),
-    ("run", "Run Odoo"),
+    ("up", "Create, update, and start Docker containers in the background"),
+    ("down", "Stop and remove Docker containers (preserve data)"),
+    ("start", "Start existing Docker containers or native Odoo in the background"),
+    ("stop", "Stop running services while preserving the runtime environment and data"),
+    ("status", "Show the current runtime state"),
+    ("run", "Run Odoo in the foreground with optional additional arguments"),
     ("shell", "Open an Odoo shell"),
     ("psql", "Open a PostgreSQL shell or execute SQL"),
     ("update", "Update installed Odoo modules"),
@@ -6151,7 +6151,7 @@ def build_parser(
                       "  completion SHELL             Generate shell completion for both workflows\n"
                       "\nExamples:\n"
                       "  odoo-compose venv init ./my-project\n"
-                      "  odoo-compose docker setup --sync\n"
+                      "  odoo-compose docker setup --sync --build\n"
                       "  odoo-compose venv setup --sync --build\n"
                       "  odoo-compose completion bash\n"
                       "\nUse 'odoo-compose <docker|venv> COMMAND --help' for command help.\n")
@@ -7178,7 +7178,7 @@ def _run_backup_restore_cli(target: str, action: str, args: list[str], prog: str
 
 def _build_odoo_parser(action: str, prog: str) -> argparse.ArgumentParser:
     descriptions = {
-        "run": "Run Odoo in the selected workspace.",
+        "run": "Run Odoo in the foreground with optional additional arguments.",
         "shell": "Open an interactive Odoo shell in the selected workspace.",
         "update": "Update installed Odoo modules using click-odoo-update.",
         "test": "Run Odoo tests (--test-enable --stop-after-init).",
@@ -7286,12 +7286,12 @@ def _run_odoo_cli(target: str, action: str, args: list[str], prog: str) -> int:
 
 def _build_lifecycle_parser(action: str, prog: str, target: str) -> argparse.ArgumentParser:
     descriptions = {
-        "up": "Regenerate workspace configuration and create or update and start Docker containers.",
-        "down": "Stop and remove Docker containers without deleting data.",
-        "start": "Start existing Docker containers." if target == "docker" else
+        "up": "Regenerate workspace configuration and create, update, and start Docker containers in the background.",
+        "down": "Stop and remove Docker containers and, for the whole project, its networks while preserving data.",
+        "start": "Start existing Docker containers in the background." if target == "docker" else
                  "Start Odoo in the background using the existing virtualenv.",
-        "stop": "Stop services without removing containers or data.",
-        "status": "Show the current workspace runtime status without changing anything.",
+        "stop": "Stop running services while preserving the runtime environment and data.",
+        "status": "Show the current runtime state without changing the workspace.",
     }
     parser = argparse.ArgumentParser(prog=f"{prog} {action}", description=descriptions[action])
     _add_workspace_arguments(parser, positional=False)
@@ -8017,7 +8017,6 @@ def _run_completion_cli(args: list[str]) -> int:
 
 def _render_project_readme(version: str, target: str) -> str:
     """Render the shared repository template with workflow-specific instructions."""
-    setup_flags = "--sync --build" if target == "venv" else "--sync"
     if target == "venv":
         requirements = """Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/),
 and the PostgreSQL server and client tools. PostgreSQL must be running
@@ -8031,13 +8030,13 @@ Run the following commands from the repository root:
 
 ```bash
 odoo-compose venv setup --sync --build
-odoo-compose venv run
+odoo-compose venv start
 ```
 
 Open <http://localhost:8069> and initialize or restore the development database
 as needed. Run subsequent commands from the repository root. Odoo runs in the
-foreground; press `Ctrl+C` to stop it. For managed background execution, use
-`odoo-compose venv start` and `odoo-compose venv stop` instead.
+background; use `odoo-compose venv stop` to stop it. For foreground execution,
+use `odoo-compose venv run` and press `Ctrl+C` to stop it.
 
 Optionally install Mailpit and Restic into `workspace/bin/` with
 `odoo-compose venv setup --install-tools`."""
@@ -8049,14 +8048,21 @@ Synchronize Git sources and recreate the virtualenv:
 odoo-compose venv setup --sync --build
 ```
 
-Start Odoo in the foreground:
+Start Odoo in the background:
 
 ```bash
-odoo-compose venv run
+odoo-compose venv start
 ```
 
-Press `Ctrl+C` in the running terminal to stop Odoo. To restart it, stop it
-and run the same command again."""
+Stop Odoo:
+
+```bash
+odoo-compose venv stop
+```
+
+For foreground execution, use `odoo-compose venv run` instead.
+The configured HTTP port is available on the host if HTTP is enabled and
+the port is free. PostgreSQL must already be running. Press `Ctrl+C` to stop Odoo."""
         dependency_update = ("After changing Python dependencies or adding addon sources, stop Odoo and\n"
                              "run `setup --sync --build` again, including any desired local layers.")
         restore = """Stop Odoo with `Ctrl+C` if running in the foreground, or use
@@ -8068,7 +8074,7 @@ odoo-compose venv restore-db workspace/odoo-backups/backup.dump
 odoo-compose venv restore-filestore workspace/odoo-backups/filestore.tar.gz
 odoo-compose venv update --all
 odoo-compose venv neutralize
-odoo-compose venv run
+odoo-compose venv start
 ```"""
         stop_note = "Stop Odoo before recreating the virtualenv or restoring its database or filestore."
     else:
@@ -8079,13 +8085,13 @@ PostgreSQL is provided by the generated Compose environment."""
 Run the following commands from the repository root:
 
 ```bash
-odoo-compose docker setup --sync
-odoo-compose docker up --build
+odoo-compose docker setup --sync --build
+odoo-compose docker up
 ```
 
 Open <http://localhost:8069> and initialize or restore the development database
 as needed. Run subsequent commands from the repository root.
-The Docker workflow starts Odoo and PostgreSQL through Compose.
+The Docker workflow starts Odoo and PostgreSQL in the background through Compose.
 Use `odoo-compose docker stop odoo` to stop only Odoo, or
 `odoo-compose docker start odoo` to start its existing container again.
 Use `up odoo` instead of `start odoo` after rebuilding or pulling a new image.
@@ -8095,11 +8101,10 @@ To refresh only Odoo base images, use `odoo-compose docker setup --build --pull 
 Synchronize Git sources and rebuild the Docker environment:
 
 ```bash
-odoo-compose docker setup --sync
-odoo-compose docker up --build
+odoo-compose docker setup --sync --build
 ```
 
-Start the workspace:
+Start the workspace in the background:
 
 ```bash
 odoo-compose docker up
@@ -8111,10 +8116,15 @@ Stop the workspace (preserving containers and data):
 odoo-compose docker stop
 ```
 
-Use `odoo-compose docker down` to remove containers and networks while keeping data."""
+Use `odoo-compose docker down` to remove containers and networks while keeping data.
+
+For foreground execution, use `odoo-compose docker run`. It starts a one-off
+container without publishing service ports or starting dependencies. PostgreSQL
+must already be running. Press `Ctrl+C` to stop Odoo. Use
+`odoo-compose docker up` for normal browser access to Odoo."""
         dependency_update = ("After changing Python dependencies or adding addon sources, run\n"
-                             "`setup --sync` again, including any desired local layers,\n"
-                             "then run `odoo-compose docker up --build`.")
+                             "`setup --sync --build` again, including any desired local layers,\n"
+                             "then run `odoo-compose docker up`.")
         restore = """Stop only the Odoo service before restoring its database and filestore.
 Keep PostgreSQL running for the restore operations:
 
@@ -8187,7 +8197,7 @@ Keep real credentials in the ignored local INI, not in the shared file.
 From the repository root, apply the shared and local settings:
 
 ```bash
-odoo-compose {target} setup -i odoo-project-local.ini {setup_flags}
+odoo-compose {target} setup -i odoo-project-local.ini --sync --build
 ```
 
 The source INI declares `[workspace] root = workspace`. Setup saves the
