@@ -496,7 +496,12 @@ def test_runtime_project_name_validation_does_not_save_ini(tmp_path, mode):
         source.write_text(DEFAULT_INI + "[docker]\nproject_name =\n")
     original = (ini.read_bytes(), compose.read_bytes(), source.read_bytes())
     with patch.object(odt, "_workspace_command") as execute:
-        assert odt._run_lifecycle_cli("docker", "status", [str(source), "--root", str(root)], "odoo-compose") == 0
+        if mode == "saved":
+            # Explicit INI selection remains supported by non-lifecycle commands.
+            parser = odt._build_odoo_parser("run", "odoo-compose")
+            opts = parser.parse_args([str(source), "--root", str(root)])
+            assert odt._existing_workspace(parser, opts, "docker") == (root.resolve(), source.resolve())
+        assert odt._run_lifecycle_cli("docker", "status", ["--root", str(root)], "odoo-compose") == 0
         assert execute.call_args.args[0][-2:] == ["ps", "-a"]
         assert execute.call_args.args[1] == root.resolve()
     assert (ini.read_bytes(), compose.read_bytes(), source.read_bytes()) == original
@@ -507,7 +512,7 @@ def test_venv_ignores_docker_project_name_mismatch(tmp_path):
     (tmp_path / "odoo-project.ini").write_text(DEFAULT_INI + "[docker]\nproject_name = other\n")
     (tmp_path / "compose.yaml").write_text("name: original\nservices: {}\n")
     with patch.object(odt, "_run_native_lifecycle", return_value=0) as execute:
-        assert odt._run_lifecycle_cli("venv", "status", [str(tmp_path)], "odoo-compose") == 0
+        assert odt._run_lifecycle_cli("venv", "status", ["--root", str(tmp_path)], "odoo-compose") == 0
         execute.assert_called_once()
 
 

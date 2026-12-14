@@ -63,8 +63,9 @@ class CLIContract(WorkspaceTest):
                     section = readme.split(f"### `{action}`\n", 1)[1].split("\n### ", 1)[0]
                     self.assertIn("<code>--root</code>", section)
                     if action in odt._LIFECYCLE_COMMANDS[workflow]:
-                        self.assertIn("ROOT|INI|SERVICE", help_text)
-                        self.assertIn("<dt><code>ROOT|INI</code></dt>", section)
+                        self.assertIn("SERVICE", help_text)
+                        self.assertNotIn("ROOT|INI", help_text)
+                        self.assertNotIn("ROOT|INI", section)
                         self.assertIn("<dt><code>SERVICE</code></dt>", section)
                     elif action in ("setup", "run", "shell", "psql", "update", "test", "neutralize", "set-system-parameters"):
                         self.assertIn("[ROOT|INI]", help_text)
@@ -326,20 +327,35 @@ def test_runtime_ini_and_root_select_same_workspace(tmp_path, monkeypatch, workf
 
 
 @pytest.mark.parametrize("workflow", ["docker", "venv"])
-def test_lifecycle_selects_positional_workspace(tmp_path, monkeypatch, workflow):
-    root = tmp_path / "workspace"
+def test_lifecycle_selects_services_not_positional_workspace(tmp_path, monkeypatch, workflow):
+    root = tmp_path / "odoo"
     root.mkdir()
     project(root)
+    project(tmp_path)
     monkeypatch.chdir(tmp_path)
     with patch.object(odt, f"_run_{'native' if workflow == 'venv' else 'docker'}_lifecycle", return_value=0) as run:
         for action in odt._LIFECYCLE_COMMANDS[workflow]:
-            assert odt._run_lifecycle_cli(workflow, action, ["workspace"], "odoo-compose") == 0
+            # Even a directory containing a valid project INI is a service name.
+            assert odt._run_lifecycle_cli(workflow, action, ["odoo"], "odoo-compose") == 0
+            assert run.call_args.args[:3] == (action, tmp_path.resolve(), tmp_path.resolve() / "odoo-project.ini")
+            assert run.call_args.args[3].services == ["odoo"]
+            assert odt._run_lifecycle_cli(workflow, action, ["--root", str(root)], "odoo-compose") == 0
             assert run.call_args.args[:3] == (action, root.resolve(), root.resolve() / "odoo-project.ini")
             assert run.call_args.args[3].services == []
-            assert odt._run_lifecycle_cli(workflow, action, ["workspace", "odoo"], "odoo-compose") == 0
-            assert run.call_args.args[3].services == ["odoo"]
             assert odt._run_lifecycle_cli(workflow, action, ["odoo", "--root", str(root)], "odoo-compose") == 0
             assert run.call_args.args[3].services == ["odoo"]
+        # A workspace cannot be selected by its name from an unconfigured directory.
+        (tmp_path / "odoo-project.ini").unlink()
+        run.reset_mock()
+        with pytest.raises(SystemExit) as exc:
+            odt._run_lifecycle_cli(workflow, "start", ["odoo"], "odoo-compose")
+        assert exc.value.code == 2
+        run.assert_not_called()
+        # Routing through the current project INI remains available.
+        project(tmp_path, "[workspace]\nroot = odoo\n")
+        assert odt._run_lifecycle_cli(workflow, "start", ["odoo"], "odoo-compose") == 0
+        assert run.call_args.args[:3] == ("start", root.resolve(), root.resolve() / "odoo-project.ini")
+        assert run.call_args.args[3].services == ["odoo"]
 
 
 @pytest.mark.parametrize("target", ["docker", "venv"])

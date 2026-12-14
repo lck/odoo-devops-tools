@@ -84,6 +84,12 @@ class GeneratedCompletions(WorkspaceTest):
           [[ " ${COMPREPLY[*]} " != *' --install-tools '* ]]
           COMP_WORDS=(odoo-compose venv run -r); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' -r '* ]]
+          COMP_WORDS=(odoo-compose docker start work); COMP_CWORD=3; _odoo_compose_completion
+          [[ ${#COMPREPLY[@]} -eq 0 ]]
+          COMP_WORDS=(odoo-compose venv stop work); COMP_CWORD=3; _odoo_compose_completion
+          [[ ${#COMPREPLY[@]} -eq 0 ]]
+          COMP_WORDS=(odoo-compose docker start --root work); COMP_CWORD=4; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' workspace '* ]]
           COMP_WORDS=(odoo-compose venv setup work); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' workspace '* ]]
           COMP_WORDS=(odoo-compose completion po); COMP_CWORD=2; _odoo_compose_completion

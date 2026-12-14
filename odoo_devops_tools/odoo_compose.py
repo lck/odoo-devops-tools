@@ -7295,9 +7295,8 @@ def _build_lifecycle_parser(action: str, prog: str, target: str) -> argparse.Arg
     }
     parser = argparse.ArgumentParser(prog=f"{prog} {action}", description=descriptions[action])
     _add_workspace_arguments(parser, positional=False)
-    parser.add_argument("services", nargs="*", metavar="ROOT|INI|SERVICE",
-                        help="Optional leading workspace path or local INI, followed by service names. "
-                             "Use --root to select the workspace unambiguously. Omit services for all services.")
+    parser.add_argument("services", nargs="*", metavar="SERVICE",
+                        help="Service names. Omit to select all services. Use --root to select another workspace.")
     if action == "up":
         parser.add_argument("--build", action="store_true", help="Build the Docker image before starting services.")
         parser.add_argument("--recreate", action="store_true", help="Force recreation of the Odoo container only.")
@@ -7630,15 +7629,6 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path, opts: argparse.Nam
 def _run_lifecycle_cli(target: str, action: str, args: list[str], prog: str) -> int:
     parser = _build_lifecycle_parser(action, prog, target)
     opts = parser.parse_intermixed_args(args)
-    opts.ini = None
-    if opts.services:
-        first = opts.services[0]
-        path = Path(first).expanduser()
-        # Bare names are services unless they identify an existing workspace.
-        # Explicit paths (./db, absolute paths, INI files) remain supported.
-        if (first.endswith(".ini") or first in (".", "..") or "/" in first or "\\" in first
-                or path.is_absolute() or (not opts.root and (path / _DEFAULT_PROJECT_INI_NAME).is_file())):
-            opts.ini = opts.services.pop(0)
     if any(service.startswith("-") for service in opts.services):
         parser.error("Service names must not start with '-'")
     if target == "venv" and any(service != "odoo" for service in opts.services):
@@ -7734,7 +7724,7 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         '    fi',
         '    if [[ "$cur" == -* ]]; then',
         '        mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")',
-        '    else',
+        '    elif [[ "$cmd" != @(' + '|'.join(_LIFECYCLE_COMMANDS['docker']) + ') ]]; then',
         '        mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
         '        compopt -o filenames 2>/dev/null || true',
         '    fi',
@@ -7816,7 +7806,7 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '    esac',
         '    if [[ "$PREFIX" == -* ]]; then',
         '        compadd -- "${candidates[@]}"',
-        '    else',
+        '    elif [[ "${words[3]}" != (' + '|'.join(_LIFECYCLE_COMMANDS['docker']) + ') ]]; then',
         '        _files',
         '    fi',
         '}',
@@ -7866,6 +7856,8 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
             # For the workflow root, allow --help / --version before the action.
             if not cmd:
                 continue
+            if cmd in _LIFECYCLE_COMMANDS[workflow]:
+                output.append(f"complete -c {name} -n '{base}_action {cmd}' -f")
             for opt in opts:
                 if opt.startswith('--'):
                     flag = '-l ' + opt[2:]
@@ -7936,7 +7928,7 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        return',
         '    } elseif ($wordToComplete.StartsWith("-")) {',
         '        $candidates = if ($optionSets.ContainsKey($action)) { $optionSets[$action] } else { $optionSets[""] }',
-        '    } else {',
+        '    } elseif ($action -notin @(' + ', '.join(_completion_ps_quote(cmd) for cmd in _LIFECYCLE_COMMANDS['docker']) + ')) {',
         '        $pathType = "file"',
         '    }',
         '    foreach ($candidate in $candidates) {',

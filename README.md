@@ -607,28 +607,23 @@ Use `odoo-compose <docker|venv> <command> --help` for command-specific help. Run
    odoo-compose venv run -r workspace
    ```
 
-2. **Specifying the workspace directory**
-
-   ```bash
-   odoo-compose venv run workspace
-   ```
-
-3. **Using the workspace `root` option in `odoo-project.ini`**
+2. **Using the workspace `root` option in `odoo-project.ini`**
 
    ```ini
    [workspace]
    root = workspace
    ```
 
-4. **Using the directory containing the specified configuration file**
+3. **Using the directory containing the specified configuration file**
 
    ```bash
    odoo-compose venv run workspace/odoo-project.ini
    ```
 
-5. **Running directly from inside the workspace**
+4. **Running directly from inside the workspace**
 
    ```bash
+   cd workspace 
    odoo-compose venv run
    ```
 
@@ -848,14 +843,12 @@ Docker only. Regenerate the local Docker build context, Odoo config and `compose
 **Usage**
 
 ```text
-odoo-compose docker up [ROOT|INI] [-r ROOT] [--build] [--recreate] [--wait-timeout SECONDS] [SERVICE ...]
+odoo-compose docker up [-r ROOT] [--build] [--recreate] [--wait-timeout SECONDS] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
-<dt><code>ROOT|INI</code></dt>
-<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
 <dt><code>SERVICE</code></dt>
 <dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
@@ -880,14 +873,12 @@ Docker only. Stop and remove selected containers via `docker compose down` (with
 **Usage**
 
 ```text
-odoo-compose docker down [ROOT|INI] [-r ROOT] [SERVICE ...]
+odoo-compose docker down [-r ROOT] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
-<dt><code>ROOT|INI</code></dt>
-<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
 <dt><code>SERVICE</code></dt>
 <dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
@@ -906,15 +897,13 @@ Docker starts existing containers in the background without creating or updating
 **Usage**
 
 ```text
-odoo-compose docker start [ROOT|INI] [-r ROOT] [SERVICE ...]
-odoo-compose venv start [ROOT|INI] [-r ROOT] [--wait-timeout SECONDS] [SERVICE ...]
+odoo-compose docker start [-r ROOT] [SERVICE ...]
+odoo-compose venv start [-r ROOT] [--wait-timeout SECONDS] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
-<dt><code>ROOT|INI</code></dt>
-<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
 <dt><code>SERVICE</code></dt>
 <dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
@@ -935,15 +924,13 @@ Docker stops containers without removing them (`docker compose stop`). Venv grac
 **Usage**
 
 ```text
-odoo-compose docker stop [ROOT|INI] [-r ROOT] [SERVICE ...]
-odoo-compose venv stop [ROOT|INI] [-r ROOT] [SERVICE ...]
+odoo-compose docker stop [-r ROOT] [SERVICE ...]
+odoo-compose venv stop [-r ROOT] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
-<dt><code>ROOT|INI</code></dt>
-<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
 <dt><code>SERVICE</code></dt>
 <dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
@@ -962,15 +949,13 @@ Display the Docker Compose service table (`docker compose ps -a`) or the native 
 **Usage**
 
 ```text
-odoo-compose docker status [ROOT|INI] [-r ROOT] [SERVICE ...]
-odoo-compose venv status [ROOT|INI] [-r ROOT] [SERVICE ...]
+odoo-compose docker status [-r ROOT] [SERVICE ...]
+odoo-compose venv status [-r ROOT] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
-<dt><code>ROOT|INI</code></dt>
-<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
 <dt><code>SERVICE</code></dt>
 <dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
