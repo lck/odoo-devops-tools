@@ -61,14 +61,14 @@ odoo-compose venv init my-project
 cd my-project
 # Check the PostgreSQL settings in odoo-project.ini before setup.
 odoo-compose venv setup --sync --build
-odoo-compose venv up
+odoo-compose venv start
 ```
 
-In both workflows, `init` creates the project, `setup --sync --build` prepares the workspace, and `up` starts Odoo.
+In both workflows, `init` creates the project, `setup --sync --build` prepares the workspace, and `docker up` or `venv start` starts Odoo.
 
 Open [http://localhost:8069](http://localhost:8069) and create your first Odoo database.
 
-To stop the environment, use `odoo-compose docker down` or `odoo-compose venv down`.
+To stop the environment, use `odoo-compose docker stop` or `odoo-compose venv stop`. Docker `down` also removes the containers and networks.
 
 For more details, see [Docker workflow](#1-docker-workflow) and [Native development with venv](#2-native-development-with-venv).
 
@@ -380,10 +380,10 @@ Check the PostgreSQL settings in the generated `odoo-project.ini` before setting
 
 ```bash
 odoo-compose venv setup --sync --build
-odoo-compose venv up
+odoo-compose venv start
 ```
 
-Odoo runs in the background using `workspace/odoo-configs/odoo-server.conf`. Open [http://localhost:8069](http://localhost:8069) to access it, or use [`down`](#down) to stop it. To run Odoo in the foreground instead, use [`run`](#run) and press Ctrl+C to stop it.
+Odoo runs in the background using `workspace/odoo-configs/odoo-server.conf`. Open [http://localhost:8069](http://localhost:8069) to access it, or use [`stop`](#stop) to stop it. To run Odoo in the foreground instead, use [`run`](#run) and press Ctrl+C to stop it.
 
 To use your own local settings when setting up the workspace:
 
@@ -552,7 +552,7 @@ The examples below run from the project root and use backups stored in `workspac
 Stop only the Odoo service so PostgreSQL remains available:
 
 ```bash
-docker compose -f workspace/compose.yaml stop odoo
+odoo-compose docker stop odoo
 odoo-compose docker restore-db --copy workspace/odoo-backups/production.dump
 odoo-compose docker restore-filestore workspace/odoo-backups/production-filestore.tar.gz
 odoo-compose docker update --all
@@ -564,7 +564,7 @@ odoo-compose docker neutralize
 If Odoo is running in the foreground, stop it with `Ctrl+C` first:
 
 ```bash
-odoo-compose venv down
+odoo-compose venv stop
 odoo-compose venv restore-db --copy workspace/odoo-backups/production.dump
 odoo-compose venv restore-filestore workspace/odoo-backups/production-filestore.tar.gz
 odoo-compose venv update --all
@@ -573,7 +573,7 @@ odoo-compose venv neutralize
 
 If the restored database already matches your addon code, you can skip [`update --all`](#update). The example updates first so that [`neutralize`](#neutralize) can run against the updated database. Do not rely on neutralization alone to protect production services.
 
-Once neutralization has succeeded and you have checked that the development settings are safe, restart Odoo with `docker compose -f workspace/compose.yaml up -d odoo` or [`odoo-compose venv run`](#run).
+Once neutralization has succeeded and you have checked that the development settings are safe, restart Odoo with `odoo-compose docker up odoo` or [`odoo-compose venv start`](#start).
 
 ---
 
@@ -588,7 +588,7 @@ python odoo_compose.py docker up
 
 # Native
 python odoo_compose.py venv setup odoo-project.ini --sync --build
-python odoo_compose.py venv up
+python odoo_compose.py venv start
 ```
 
 ---
@@ -640,13 +640,17 @@ Use `odoo-compose <docker|venv> <command> --help` for command-specific help. Run
 <dt><a href="#setup"><code>setup</code></a></dt>
 <dd><p>Create or update a workspace, optionally synchronizing sources and generating artifacts.</p></dd>
 <dt><a href="#up"><code>up</code></a></dt>
-<dd><p>Regenerate workspace artifacts and start Odoo in the background.</p></dd>
+<dd><p>Create, update, and start Docker containers in the background.</p></dd>
 <dt><a href="#down"><code>down</code></a></dt>
-<dd><p>Stop the runtime without deleting data.</p></dd>
+<dd><p>Stop and remove Docker containers and, for the whole project, its networks while preserving data.</p></dd>
+<dt><a href="#start"><code>start</code></a></dt>
+<dd><p>Start existing Docker containers or native Odoo in the background.</p></dd>
+<dt><a href="#stop"><code>stop</code></a></dt>
+<dd><p>Stop running services while preserving the runtime environment and data.</p></dd>
 <dt><a href="#status"><code>status</code></a></dt>
 <dd><p>Show the current runtime state.</p></dd>
 <dt><a href="#run"><code>run</code></a></dt>
-<dd><p>Run Odoo with additional arguments.</p></dd>
+<dd><p>Run Odoo in the foreground with optional additional arguments.</p></dd>
 <dt><a href="#shell"><code>shell</code></a></dt>
 <dd><p>Open an Odoo shell.</p></dd>
 <dt><a href="#psql"><code>psql</code></a></dt>
@@ -839,25 +843,21 @@ odoo-compose docker setup 'https://github.com/lck/odoo-devops-tools/blob/main/ex
 
 ### `up`
 
-Prepare and start Odoo in the selected workspace. An existing `odoo-project.ini` is required.
-
-- [`docker up`](#up) regenerates the local Docker build context, Odoo config and `compose.yaml`, then runs `docker compose up -d --wait` (with `--build` when requested). Use Docker Compose directly for advanced operations.
-- [`venv up`](#up) regenerates its configuration and starts Odoo in the background using the existing virtualenv.
-
-Neither variant fetches Git updates or recreates the virtual environment.
+Docker only. Regenerate the local Docker build context, Odoo config and `compose.yaml`, then run `docker compose up -d --wait`. Create or recreate containers when required and start services in the background, including dependencies as Compose normally does. Does not synchronize Git sources. Use `up` (not `start`) to apply a newly pulled or built image.
 
 **Usage**
 
 ```text
-odoo-compose docker up [ROOT|INI] [-r ROOT] [--build] [--recreate]
-odoo-compose venv up [ROOT|INI] [-r ROOT]
+odoo-compose docker up [ROOT|INI] [-r ROOT] [--build] [--recreate] [--wait-timeout SECONDS] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
 <dt><code>ROOT|INI</code></dt>
-<dd><p>Optional workspace directory or local project INI (see <a href="#choosing-a-workspace-directory">choosing a workspace directory</a>).</p></dd>
+<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
+<dt><code>SERVICE</code></dt>
+<dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
 
 **Options**
@@ -866,30 +866,86 @@ odoo-compose venv up [ROOT|INI] [-r ROOT]
 <dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Select an existing workspace (overrides <code>[workspace] root</code> in the primary local INI).</p></dd>
 <dt><code>--build</code></dt>
-<dd><p>Build Docker images before starting the services (Docker only). Useful during development when you want to rebuild and start in one step.</p></dd>
+<dd><p>Build Docker images before starting the services. Useful during development.</p></dd>
 <dt><code>--recreate</code></dt>
-<dd><p>Force recreation of the Odoo container, without forcing recreation of the database container (Docker only).</p></dd>
+<dd><p>Force recreation of the Odoo container only; requires Odoo to be selected.</p></dd>
+<dt><code>--wait-timeout</code> <i>SECONDS</i></dt>
+<dd><p>Maximum time to wait for service readiness, in positive seconds. Passed to Compose; omitted by default.</p></dd>
 </dl>
 
 ### `down`
 
-Stop the selected workspace, preserving data.
-
-- [`docker down`](#down) delegates to `docker compose down` **without** `--volumes`.
-- [`venv down`](#down) gracefully stops only the verified Odoo process created by [`odoo-compose venv up`](#up).
+Docker only. Stop and remove selected containers via `docker compose down` (without `--volumes`). With no services, also remove project networks as Compose normally does.
 
 **Usage**
 
 ```text
-odoo-compose docker down [ROOT|INI] [-r ROOT]
-odoo-compose venv down [ROOT|INI] [-r ROOT]
+odoo-compose docker down [ROOT|INI] [-r ROOT] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
 <dt><code>ROOT|INI</code></dt>
-<dd><p>Optional workspace directory or local project INI (see <a href="#choosing-a-workspace-directory">choosing a workspace directory</a>).</p></dd>
+<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
+<dt><code>SERVICE</code></dt>
+<dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
+</dl>
+
+**Options**
+
+<dl class="cli-reference">
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Select an existing workspace (overrides <code>[workspace] root</code> in the primary local INI).</p></dd>
+</dl>
+
+### `start`
+
+Docker starts existing containers in the background without creating or updating them (`docker compose start`). Venv regenerates its configuration and starts the tracked Odoo process in the background, using the existing virtualenv. It does not fetch sources or rebuild the virtualenv.
+
+**Usage**
+
+```text
+odoo-compose docker start [ROOT|INI] [-r ROOT] [SERVICE ...]
+odoo-compose venv start [ROOT|INI] [-r ROOT] [--wait-timeout SECONDS] [SERVICE ...]
+```
+
+**Arguments**
+
+<dl class="cli-reference">
+<dt><code>ROOT|INI</code></dt>
+<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
+<dt><code>SERVICE</code></dt>
+<dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
+</dl>
+
+**Options**
+
+<dl class="cli-reference">
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Select an existing workspace (overrides <code>[workspace] root</code> in the primary local INI).</p></dd>
+<dt><code>--wait-timeout</code> <i>SECONDS</i></dt>
+<dd><p>Maximum time to wait for service readiness, in positive seconds. Venv only. Wait for a live Odoo process to respond to HTTP; without this option, only the existing startup check is performed. A timeout returns a failure but leaves the process tracked so it can be inspected or stopped. HTTP readiness does not guarantee database or module health.</p></dd>
+</dl>
+
+### `stop`
+
+Docker stops containers without removing them (`docker compose stop`). Venv gracefully stops only the verified managed Odoo process. Data is preserved.
+
+**Usage**
+
+```text
+odoo-compose docker stop [ROOT|INI] [-r ROOT] [SERVICE ...]
+odoo-compose venv stop [ROOT|INI] [-r ROOT] [SERVICE ...]
+```
+
+**Arguments**
+
+<dl class="cli-reference">
+<dt><code>ROOT|INI</code></dt>
+<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
+<dt><code>SERVICE</code></dt>
+<dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
 
 **Options**
@@ -901,23 +957,22 @@ odoo-compose venv down [ROOT|INI] [-r ROOT]
 
 ### `status`
 
-Check whether Odoo is running without provisioning or changing the workspace.
-
-- [`docker status`](#status) displays the Docker Compose service table.
-- [`venv status`](#status) reports the tracked Odoo PID and whether the process is still running.
+Display the Docker Compose service table (`docker compose ps -a`) or the native tracked Odoo process status, without changing the workspace.
 
 **Usage**
 
 ```text
-odoo-compose docker status [ROOT|INI] [-r ROOT]
-odoo-compose venv status [ROOT|INI] [-r ROOT]
+odoo-compose docker status [ROOT|INI] [-r ROOT] [SERVICE ...]
+odoo-compose venv status [ROOT|INI] [-r ROOT] [SERVICE ...]
 ```
 
 **Arguments**
 
 <dl class="cli-reference">
 <dt><code>ROOT|INI</code></dt>
-<dd><p>Optional workspace directory or local project INI (see <a href="#choosing-a-workspace-directory">choosing a workspace directory</a>).</p></dd>
+<dd><p>Optional leading workspace path or local project INI. Use <code>--root</code> to select a workspace unambiguously, especially if a directory name is also a service name.</p></dd>
+<dt><code>SERVICE</code></dt>
+<dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
 
 **Options**
@@ -929,7 +984,7 @@ odoo-compose venv status [ROOT|INI] [-r ROOT]
 
 ### `run`
 
-Run Odoo directly from the selected workspace.
+Run Odoo in the foreground directly from the selected workspace.
 
 - [`docker run`](#run) uses a one-off container
 - [`venv run`](#run) uses the existing virtualenv and generated `odoo-server.conf`.

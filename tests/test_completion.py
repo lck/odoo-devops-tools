@@ -47,6 +47,13 @@ class GeneratedCompletions(WorkspaceTest):
           [[ " ${COMPREPLY[*]} " != *' setup '* ]]
           COMP_WORDS=(odoo-compose venv in); COMP_CWORD=2; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' init '* ]]
+          COMP_WORDS=(odoo-compose venv ''); COMP_CWORD=2; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' start '* && " ${COMPREPLY[*]} " == *' stop '* ]]
+          [[ " ${COMPREPLY[*]} " != *' up '* && " ${COMPREPLY[*]} " != *' down '* ]]
+          COMP_WORDS=(odoo-compose docker ''); COMP_CWORD=2; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' up '* && " ${COMPREPLY[*]} " == *' down '* && " ${COMPREPLY[*]} " == *' start '* ]]
+          COMP_WORDS=(odoo-compose venv start --wait); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --wait-timeout '* ]]
           COMP_WORDS=(odoo-compose docker init --od); COMP_CWORD=3; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " != *' --odoo-version '* ]]
           COMP_WORDS=(odoo-compose docker init --se); COMP_CWORD=3; _odoo_compose_completion

@@ -17,9 +17,11 @@ from tests.common import WorkspaceTest, cli, fails, ok, project
 class CLIContract(WorkspaceTest):
 
     def test_workflow_is_mandatory(self):
-        for command in ("init", "setup", "up", "down", "status", "run", "update", "backup-db", "set-system-parameters", "psql"):
+        for command in ("init", "setup", "up", "down", "start", "stop", "status", "run", "update", "backup-db", "set-system-parameters", "psql"):
             with self.subTest(command=command):
-                fails(cli(command), "Missing workflow")
+                error = fails(cli(command), "Missing workflow")
+                if command in ("up", "down"):
+                    self.assertNotIn(f"odoo-compose venv {command}", error)
         self.assertIn("Workflows", ok(cli("--help")))
         self.assertRegex(ok(cli("--version")), r"odoo-compose [0-9]+\.[0-9]+\.[0-9]+")
         self.assertIn("Workflows", ok(cli()))
@@ -40,11 +42,18 @@ class CLIContract(WorkspaceTest):
             self.assertIn("Commands:", ok(cli(workflow, "--help")))
             self.assertIn(workflow, ok(cli(workflow, "--version")))
         self.assertIn("--all", ok(cli("venv", "update", "--help")))
+        native_help = ok(cli("venv", "--help"))
+        for action in ("up", "down"):
+            self.assertNotRegex(native_help, rf"(?m)^  {action}\s")
+            fails(cli("venv", action, "--help"), "unrecognized arguments")
+        for workflow in ("docker", "venv"):
+            for action in ("start", "stop"):
+                self.assertIn("SERVICE", ok(cli(workflow, action, "--help")))
 
     def test_workspace_argument_help_is_consistent(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         for workflow in ("docker", "venv"):
-            for action in ("setup", "up", "down", "status", "run", "shell", "psql", "update", "test", "neutralize", "set-system-parameters",
+            for action in ("setup", *odt._LIFECYCLE_COMMANDS[workflow], "run", "shell", "psql", "update", "test", "neutralize", "set-system-parameters",
                            "backup-db", "restore-db", "backup-filestore", "restore-filestore", "restic",
                            "backup-filestore-restic", "restore-filestore-restic"):
                 with self.subTest(workflow=workflow, action=action):
@@ -53,7 +62,11 @@ class CLIContract(WorkspaceTest):
                     self.assertIn("[workspace] root", " ".join(help_text.split()))
                     section = readme.split(f"### `{action}`\n", 1)[1].split("\n### ", 1)[0]
                     self.assertIn("<code>--root</code>", section)
-                    if action in ("setup", "up", "down", "status", "run", "shell", "psql", "update", "test", "neutralize", "set-system-parameters"):
+                    if action in odt._LIFECYCLE_COMMANDS[workflow]:
+                        self.assertIn("ROOT|INI|SERVICE", help_text)
+                        self.assertIn("<dt><code>ROOT|INI</code></dt>", section)
+                        self.assertIn("<dt><code>SERVICE</code></dt>", section)
+                    elif action in ("setup", "run", "shell", "psql", "update", "test", "neutralize", "set-system-parameters"):
                         self.assertIn("[ROOT|INI]", help_text)
                         self.assertIn("<dt><code>ROOT|INI</code></dt>", section)
                     else:
@@ -124,6 +137,8 @@ class CLIContract(WorkspaceTest):
                 self.assertIn(f"odoo-compose {workflow} test --test-tags /my_module", readme)
                 self.assertIn("odoo-compose venv run" if workflow == "venv" else
                               "odoo-compose docker up --build", readme)
+                self.assertIn(f"odoo-compose {workflow} start", readme)
+                self.assertIn(f"odoo-compose {workflow} stop", readme)
                 if workflow == "venv":
                     for action in ("up", "down", "status"):
                         self.assertNotRegex(readme, rf"odoo-compose venv {action}\b")
@@ -317,9 +332,14 @@ def test_lifecycle_selects_positional_workspace(tmp_path, monkeypatch, workflow)
     project(root)
     monkeypatch.chdir(tmp_path)
     with patch.object(odt, f"_run_{'native' if workflow == 'venv' else 'docker'}_lifecycle", return_value=0) as run:
-        for action in ("up", "down", "status"):
+        for action in odt._LIFECYCLE_COMMANDS[workflow]:
             assert odt._run_lifecycle_cli(workflow, action, ["workspace"], "odoo-compose") == 0
             assert run.call_args.args[:3] == (action, root.resolve(), root.resolve() / "odoo-project.ini")
+            assert run.call_args.args[3].services == []
+            assert odt._run_lifecycle_cli(workflow, action, ["workspace", "odoo"], "odoo-compose") == 0
+            assert run.call_args.args[3].services == ["odoo"]
+            assert odt._run_lifecycle_cli(workflow, action, ["odoo", "--root", str(root)], "odoo-compose") == 0
+            assert run.call_args.args[3].services == ["odoo"]
 
 
 @pytest.mark.parametrize("target", ["docker", "venv"])

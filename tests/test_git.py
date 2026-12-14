@@ -75,7 +75,9 @@ class GitSourceSelection(WorkspaceTest):
             with self.subTest(flow=flow, flags=flags):
                 self.config(docker_source="workspace")
                 self.setup_ws(flow, "--sync", "all")
-                paths = (self.ws / "odoo", self.ws / "odoo-addons/one")
+                # CLI workspace resolution expands Windows short (8.3) paths.
+                workspace = self.ws.resolve()
+                paths = (workspace / "odoo", workspace / "odoo-addons/one")
                 # A local Git configuration marker survives normal fetch/checkout,
                 # but is lost on reclone. Dirty files are only added to force targets.
                 for path, mode in zip(paths, expected):

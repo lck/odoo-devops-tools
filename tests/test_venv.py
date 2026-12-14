@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sys
 import unittest
 from unittest.mock import patch
@@ -233,32 +234,69 @@ def test_postgres_binary_directory_uses_cwd(tmp_path, monkeypatch):
 
 
 class NativeLifecycle(WorkspaceTest):
-    def test_up_down_status_and_stale_pid(self):
+    def test_start_stop_status_and_stale_pid(self):
         odoo = self.ws / "odoo"
         odoo.mkdir()
-        (odoo / "odoo-bin").write_text("import time\nprint('Odoo started', flush=True)\nwhile True: time.sleep(.5)\n")
-        self.project("[odoo]\nversion = 19.0\npath = odoo\n[config]\ndb_name = lifecycle_test\n")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        (odoo / "odoo-bin").write_text(f"""import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'Odoo ready')
+time.sleep(.6)
+HTTPServer(('127.0.0.1', {port}), Handler).serve_forever()
+""")
+        ini = f"[odoo]\nversion = 19.0\npath = odoo\n[config]\ndb_name = lifecycle_test\nhttp_port = {port}\n"
+        self.project(ini)
         ok(run(sys.executable, "-m", "venv", self.ws / "venv", timeout=180))
 
         def invoke(*args):
             return self.invoke("venv", *args)
 
         state = self.ws / ".odt-env/odoo-process.json"
-        self.addCleanup(lambda: cli("venv", "down", "--root", self.ws))
+        self.addCleanup(lambda: cli("venv", "stop", "--root", self.ws))
         self.assertIn("stopped", ok(invoke("status")))
-        self.assertIn("started", ok(invoke("up")))
+        output = ok(invoke("start", "odoo", "--wait-timeout", "20"))
+        self.assertIn("started", output)
+        self.assertIn("HTTP ready", output)
         first = json.loads(state.read_text())
         self.assertIn("running", ok(invoke("status")))
-        self.assertIn("already running", ok(invoke("up")))
-        self.project("[odoo]\nversion = 19.0\npath = odoo\n[config]\ndb_name = lifecycle_test\nlog_level = debug\n")
-        self.assertIn("started", ok(invoke("up")))
+        output = ok(invoke("start", "odoo", "--wait-timeout", "20"))
+        self.assertIn("already running", output)
+        self.assertIn("HTTP ready", output)
+        self.project(ini + "log_level = debug\n")
+        self.assertIn("HTTP ready", ok(invoke("start", "odoo", "--wait-timeout", "20")))
         second = json.loads(state.read_text())
         self.assertNotEqual(first["identity"], second["identity"])
-        self.assertIn("stopped", ok(invoke("down")))
-        self.assertIn("already stopped", ok(invoke("down")))
+        self.assertIn("stopped", ok(invoke("stop", "odoo")))
+        self.assertIn("already stopped", ok(invoke("stop", "odoo")))
         state.write_text(json.dumps(dict(pid=os.getpid(), root=str(self.ws), identity="wrong")))
         self.assertIn("stale", ok(invoke("status")))
-        self.assertIn("already stopped", ok(invoke("down")))
+        self.assertIn("already stopped", ok(invoke("stop", "odoo")))
+
+
+@pytest.mark.parametrize("status, running, message", [(200, True, None), (303, True, None), (404, True, "timed out"), (503, True, "timed out"), (200, False, "exited")])
+def test_native_wait_ready(tmp_path, status, running, message):
+    from unittest.mock import Mock
+    connection = Mock()
+    connection.getresponse.return_value.status = status
+    with patch.object(odt, "_native_process_running", return_value=running), \
+            patch.object(odt.http.client, "HTTPConnection", return_value=connection) as http, \
+            patch.object(odt.time, "monotonic", side_effect=[0, 0, 1, 1]), \
+            patch.object(odt.time, "sleep"):
+        if message:
+            with pytest.raises(odt._WorkspaceOperationError, match=message):
+                odt._native_wait_ready(tmp_path, {}, {"http_interface": "0.0.0.0", "http_port": "8070"}, 1)
+        else:
+            odt._native_wait_ready(tmp_path, {}, {"http_interface": "0.0.0.0", "http_port": "8070"}, 1)
+            http.assert_called_once_with("127.0.0.1", 8070, timeout=1)
+            connection.request.assert_called_once_with("GET", "/web/login")
+        if running:
+            connection.close.assert_called_once()
 
 
 if __name__ == "__main__":

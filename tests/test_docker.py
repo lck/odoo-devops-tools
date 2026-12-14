@@ -460,7 +460,7 @@ def test_runtime_commands_reject_project_name_mismatch(tmp_path, caplog):
     compose.write_text("name: original\nservices: {}\n")
     original = (ini.read_bytes(), compose.read_bytes())
     commands = [
-        ("down",), ("status",), ("run",), ("shell",), ("update",), ("test",),
+        ("down",), ("start",), ("stop",), ("status",), ("run",), ("shell",), ("update",), ("test",),
         ("neutralize",), ("set-system-parameters",),
         ("backup-db",), ("restore-db", "backup.dump"),
         ("backup-filestore",), ("restore-filestore", "backup.tar.gz"),
@@ -511,6 +511,44 @@ def test_venv_ignores_docker_project_name_mismatch(tmp_path):
         execute.assert_called_once()
 
 
+@pytest.mark.parametrize("action, args, expected", [
+    ("start", ["db", "odoo"], ["start", "db", "odoo"]),
+    ("stop", ["odoo"], ["stop", "odoo"]),
+    ("status", ["db"], ["ps", "-a", "db"]),
+    ("down", ["db"], ["down", "db"]),
+    ("up", ["db", "--wait-timeout", "240", "mailpit"],
+     ["up", "-d", "--wait", "--wait-timeout", "240", "db", "mailpit"]),
+])
+def test_selective_lifecycle_delegates_to_compose(tmp_path, action, args, expected):
+    project(tmp_path)
+    state = tmp_path / ".odt-env/docker-odoo-runtime.json"
+    state.parent.mkdir()
+    state.write_text("{}")
+    with patch.object(odt, "_workspace_docker_command", return_value=["docker"]), \
+            patch.object(odt, "_workspace_command") as execute, \
+            patch.object(odt, "sync_project") as sync, \
+            patch.object(odt.subprocess, "run") as query:
+        assert odt._run_lifecycle_cli("docker", action, ["--root", str(tmp_path), *args], "odoo-compose") == 0
+        execute.assert_called_once_with(["docker", "compose", *expected], tmp_path.resolve())
+        assert sync.call_count == int(action == "up")
+        query.assert_not_called()
+        assert state.exists()
+
+
+def test_lifecycle_rejects_invalid_options(tmp_path):
+    project(tmp_path)
+    for workflow, action, args in (
+        ("docker", "up", ["db", "--recreate"]),
+        ("docker", "down", ["--", "--volumes"]),
+        ("docker", "up", ["--wait-timeout", "0"]),
+        ("venv", "start", ["--wait-timeout", "-1"]),
+        ("venv", "stop", ["mailpit"]),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            odt._run_lifecycle_cli(workflow, action, ["--root", str(tmp_path), *args], "odoo-compose")
+        assert exc.value.code == 2
+
+
 @unittest.skipIf(os.name == "nt", "Fake POSIX docker executable; Windows generation is tested elsewhere")
 class DockerLifecycle(WorkspaceTest):
     def setUp(self):
@@ -556,8 +594,9 @@ esac
         self.command("setup", self.ws / "odoo-project.ini")
         self.command("up")
         self.assertIn("--no-deps --force-recreate odoo", self.log.read_text())
-        self.command("up", "--build", "--recreate")
-        self.assertIn("compose up -d --wait --build", self.log.read_text())
+        self.command("up", "odoo", "--build", "--recreate", "--wait-timeout", "240")
+        self.assertIn("compose up -d --wait --wait-timeout 240 --build odoo", self.log.read_text())
+        self.assertIn("compose up -d --wait --wait-timeout 240 --no-deps --force-recreate odoo", self.log.read_text())
         self.assertEqual(self.log.read_text().count("--force-recreate odoo"), 2)
         self.command("down")
         self.assertIn("compose down", self.log.read_text())

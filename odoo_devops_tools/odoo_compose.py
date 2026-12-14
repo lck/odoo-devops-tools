@@ -17,6 +17,7 @@ import configparser
 import contextlib
 import ctypes
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -212,14 +213,19 @@ _NATIVE_RUNTIME_LOG = "odoo-up.log"
 _INI_PATH_VARIABLES = ("workspace", "project", "cwd")
 _INI_REFERENCE = re.compile(r"(\\*)\$\{([^}]+)\}")
 
-_LIFECYCLE_COMMANDS = ("up", "down", "status")
+_LIFECYCLE_COMMANDS = {
+    "docker": ("up", "down", "start", "stop", "status"),
+    "venv": ("start", "stop", "status"),
+}
 _ODOO_COMMANDS = ("run", "shell", "update", "test")
 
 _CLI_COMMANDS = (
     ("init", "Create a project repository template"),
     ("setup", "Create or update an Odoo workspace"),
-    ("up", "Prepare and start the Odoo workspace"),
-    ("down", "Stop the Odoo workspace (keep data)"),
+    ("up", "Create or update and start Docker containers"),
+    ("down", "Stop and remove Docker containers (keep data)"),
+    ("start", "Start services"),
+    ("stop", "Stop services"),
     ("status", "Show the Odoo runtime status"),
     ("run", "Run Odoo"),
     ("shell", "Open an Odoo shell"),
@@ -237,6 +243,11 @@ _CLI_COMMANDS = (
     ("restore-filestore-restic", "Restore a Restic filestore snapshot"),
 )
 _CLI_COMMANDS_NAMES = [name for name, _ in _CLI_COMMANDS]
+
+
+def _workflow_commands(target: str) -> list[str]:
+    return [name for name in _CLI_COMMANDS_NAMES
+            if name not in _LIFECYCLE_COMMANDS["docker"] or name in _LIFECYCLE_COMMANDS[target]]
 
 
 # -----------------------------
@@ -6146,7 +6157,7 @@ def build_parser(
                       "\nUse 'odoo-compose <docker|venv> COMMAND --help' for command help.\n")
         else:
             epilog = ("Commands:\n" + "\n".join(
-                f"  {name:<27} {description}" for name, description in _CLI_COMMANDS
+                f"  {name:<27} {description}" for name, description in _CLI_COMMANDS if name in _workflow_commands(target)
             ) + f"\n\nUse '{prog} COMMAND --help' for command-specific help.\n")
         parser = argparse.ArgumentParser(
             prog=prog,
@@ -7275,15 +7286,24 @@ def _run_odoo_cli(target: str, action: str, args: list[str], prog: str) -> int:
 
 def _build_lifecycle_parser(action: str, prog: str, target: str) -> argparse.ArgumentParser:
     descriptions = {
-        "up": "Regenerate the workspace configuration and start Odoo in the background.",
-        "down": "Stop the running workspace without deleting databases or filestores.",
+        "up": "Regenerate workspace configuration and create or update and start Docker containers.",
+        "down": "Stop and remove Docker containers without deleting data.",
+        "start": "Start existing Docker containers." if target == "docker" else
+                 "Start Odoo in the background using the existing virtualenv.",
+        "stop": "Stop services without removing containers or data.",
         "status": "Show the current workspace runtime status without changing anything.",
     }
     parser = argparse.ArgumentParser(prog=f"{prog} {action}", description=descriptions[action])
-    _add_workspace_arguments(parser)
-    if action == "up" and target == "docker":
+    _add_workspace_arguments(parser, positional=False)
+    parser.add_argument("services", nargs="*", metavar="ROOT|INI|SERVICE",
+                        help="Optional leading workspace path or local INI, followed by service names. "
+                             "Use --root to select the workspace unambiguously. Omit services for all services.")
+    if action == "up":
         parser.add_argument("--build", action="store_true", help="Build the Docker image before starting services.")
         parser.add_argument("--recreate", action="store_true", help="Force recreation of the Odoo container only.")
+    if action == "up" or (target == "venv" and action == "start"):
+        parser.add_argument("--wait-timeout", type=int, metavar="SECONDS",
+                            help="Maximum time to wait for service readiness (positive seconds).")
     return parser
 
 
@@ -7295,7 +7315,7 @@ def _native_runtime_paths(root: Path) -> tuple[Path, Path, Path]:
 
 @contextlib.contextmanager
 def _native_runtime_lock(root: Path):
-    """Serialize up/down across CLI invocations; never leave a stale lock owner."""
+    """Serialize start/stop across CLI invocations; never leave a stale lock owner."""
     _, lock_path, _ = _native_runtime_paths(root)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as lock_file:
@@ -7428,7 +7448,7 @@ def _native_stop_process(state: dict[str, Any]) -> None:
             subprocess.run(["taskkill", "/PID", str(pid), "/T"],
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        # up starts a dedicated session; refuse to signal any unrelated group.
+        # start creates a dedicated session; refuse to signal any unrelated group.
         if os.getpgid(pid) != pid:
             raise _WorkspaceOperationError("Odoo is no longer the leader of its recorded process group")
         os.killpg(pid, signal.SIGTERM)
@@ -7494,15 +7514,20 @@ def _run_docker_lifecycle(action: str, root: Path, ini: Path, opts: argparse.Nam
         # Provision existing sources only; never clone repos, install packages or create a new project.
         sync_project(ini, sync_odoo=False, sync_addons=False, root_override=root,
                      target="docker", no_provisioning_log=True)
+        up = compose + ["up", "-d", "--wait"]
+        if opts.wait_timeout is not None:
+            up += ["--wait-timeout", str(opts.wait_timeout)]
+        if opts.build:
+            up.append("--build")
+        if opts.services and "odoo" not in opts.services:
+            _workspace_command(up + opts.services, root)
+            return 0
         new_hash = _sha256_file(conf)
         preexisting = subprocess.run(compose + ["ps", "-q", "odoo"], cwd=root,
                                      text=True, capture_output=True, check=False)
         if preexisting.returncode:
             raise _WorkspaceOperationError("could not query Docker Compose Odoo container")
-        up = compose + ["up", "-d", "--wait"]
-        if opts.build:
-            up.append("--build")
-        _workspace_command(up, root)
+        _workspace_command(up + opts.services, root)
         current = subprocess.run(compose + ["ps", "-q", "odoo"], cwd=root,
                                  text=True, capture_output=True, check=False)
         if current.returncode or not current.stdout.strip():
@@ -7513,8 +7538,10 @@ def _run_docker_lifecycle(action: str, root: Path, ini: Path, opts: argparse.Nam
                  previous.get("container_id") != container_id)):
             # A bind-mounted odoo.conf change is invisible to Compose config hashing.
             # Recreate only Odoo; do not restart PostgreSQL or delete its data.
-            _workspace_command(compose + ["up", "-d", "--wait", "--no-deps",
-                                          "--force-recreate", "odoo"], root)
+            recreate = compose + ["up", "-d", "--wait"]
+            if opts.wait_timeout is not None:
+                recreate += ["--wait-timeout", str(opts.wait_timeout)]
+            _workspace_command(recreate + ["--no-deps", "--force-recreate", "odoo"], root)
             current = subprocess.run(compose + ["ps", "-q", "odoo"], cwd=root,
                                      text=True, capture_output=True, check=False)
             if current.returncode or not current.stdout.strip():
@@ -7522,15 +7549,39 @@ def _run_docker_lifecycle(action: str, root: Path, ini: Path, opts: argparse.Nam
             container_id = current.stdout.strip()
         _write_json_atomic(runtime_path, {"container_id": container_id, "config_sha256": new_hash})
         return 0
-    if action == "down":
-        _workspace_command(compose + ["down"], root)
+    command = ["ps", "-a"] if action == "status" else [action]
+    _workspace_command(compose + command + opts.services, root)
+    if action == "down" and (not opts.services or "odoo" in opts.services):
         (root / ".odt-env" / "docker-odoo-runtime.json").unlink(missing_ok=True)
-        return 0
-    _workspace_command(compose + ["ps", "-a"], root)
     return 0
 
 
-def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
+def _native_wait_ready(root: Path, state: dict[str, Any], config: dict[str, Any], timeout: int) -> None:
+    """Wait for a live Odoo process to serve HTTP, without requiring an initialized database."""
+    host = config.get("http_interface") or config.get("xmlrpc_interface") or "127.0.0.1"
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    port = int(config.get("http_port") or config.get("xmlrpc_port") or 8069)
+    deadline = time.monotonic() + timeout
+    _, _, log_path = _native_runtime_paths(root)
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not _native_process_running(state):
+            raise _WorkspaceOperationError(f"Odoo exited during startup; check {log_path}")
+        connection = http.client.HTTPConnection(host, port, timeout=min(remaining, 1))
+        try:
+            connection.request("GET", "/web/login")
+            response = connection.getresponse()
+            if 200 <= response.status < 400 and _native_process_running(state):
+                print(f"Odoo: HTTP ready ({host}:{port})")
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            connection.close()
+        time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    raise _WorkspaceOperationError(f"Odoo HTTP readiness timed out after {timeout}s; check {log_path}")
+
+
+def _run_native_lifecycle(action: str, root: Path, ini: Path, opts: argparse.Namespace) -> int:
     state_path, _, log_path = _native_runtime_paths(root)
     if action == "status":
         state = _native_read_process(root)
@@ -7542,7 +7593,7 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
     with _native_runtime_lock(root):
         state = _native_read_process(root)
         running = bool(state and _native_process_running(state))
-        if action == "down":
+        if action == "stop":
             if running:
                 _native_stop_process(state)
                 print("Odoo: stopped")
@@ -7551,34 +7602,57 @@ def _run_native_lifecycle(action: str, root: Path, ini: Path) -> int:
             state_path.unlink(missing_ok=True)
             return 0
         conf = Layout.from_root(root).conf_path
-        # Native up requires a provisioned environment. Never recreate the venv.
+        # Native start requires a provisioned environment. Never recreate the venv.
         if not (_venv_executable(root / "venv", "python")).is_file():
             raise _WorkspaceOperationError("native virtualenv not found; run setup odoo-project.ini --build first")
         sync_project(ini, sync_odoo=False, sync_addons=False, root_override=root,
                      target="venv", no_provisioning_log=True)
-        if running and state.get("config_sha256") == _sha256_file(conf):
-            print(f"Odoo: already running (PID {state['pid']})")
-            return 0
         cfg = load_project_config(ini, log_resolved=False, log_overrides=False,
                                   path_variables=_ini_path_variables(ini.parent, root))
+        if opts.wait_timeout is not None and str(cfg.config.get("http_enable", "true")).lower() in ("false", "0", "no", "off"):
+            raise _WorkspaceOperationError("--wait-timeout requires Odoo HTTP to be enabled")
+        if running and state.get("config_sha256") == _sha256_file(conf):
+            print(f"Odoo: already running (PID {state['pid']})")
+            if opts.wait_timeout is not None:
+                _native_wait_ready(root, state, cfg.config, opts.wait_timeout)
+            return 0
         if running:
             _native_stop_process(state)
             state_path.unlink(missing_ok=True)
         elif state:
             state_path.unlink(missing_ok=True)  # never signal a reused PID
-        _native_start_process(root, cfg, conf)
+        state = _native_start_process(root, cfg, conf)
+        if opts.wait_timeout is not None:
+            _native_wait_ready(root, state, cfg.config, opts.wait_timeout)
         return 0
 
 
 def _run_lifecycle_cli(target: str, action: str, args: list[str], prog: str) -> int:
     parser = _build_lifecycle_parser(action, prog, target)
-    opts = parser.parse_args(args)
+    opts = parser.parse_intermixed_args(args)
+    opts.ini = None
+    if opts.services:
+        first = opts.services[0]
+        path = Path(first).expanduser()
+        # Bare names are services unless they identify an existing workspace.
+        # Explicit paths (./db, absolute paths, INI files) remain supported.
+        if (first.endswith(".ini") or first in (".", "..") or "/" in first or "\\" in first
+                or path.is_absolute() or (not opts.root and (path / _DEFAULT_PROJECT_INI_NAME).is_file())):
+            opts.ini = opts.services.pop(0)
+    if any(service.startswith("-") for service in opts.services):
+        parser.error("Service names must not start with '-'")
+    if target == "venv" and any(service != "odoo" for service in opts.services):
+        parser.error("Unknown native service; available services: odoo")
+    if getattr(opts, "wait_timeout", None) is not None and opts.wait_timeout <= 0:
+        parser.error("--wait-timeout must be a positive number of seconds")
+    if getattr(opts, "recreate", False) and opts.services and "odoo" not in opts.services:
+        parser.error("--recreate requires Odoo to be selected")
     root, ini = _existing_workspace(parser, opts, target)
 
     try:
         if target == "docker":
             return _run_docker_lifecycle(action, root, ini, opts)
-        return _run_native_lifecycle(action, root, ini)
+        return _run_native_lifecycle(action, root, ini, opts)
     except (OSError, ValueError, configparser.Error, _WorkspaceOperationError) as exc:
         _logger.error("Could not %s workspace: %s", action, exc)
         return 1
@@ -7675,7 +7749,7 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
     private_parts = []
     for workflow, workflow_options in (('docker', options), ('venv', native_options)):
         private_name = name + '-' + workflow
-        private_script = _completion_bash(private_name, _CLI_COMMANDS_NAMES, workflow_options)
+        private_script = _completion_bash(private_name, _workflow_commands(workflow), workflow_options)
         private_fn = '_' + private_name.replace('-', '_') + '_completion'
         private_script = private_script.replace(f'complete -F {private_fn} {private_name}\n', '')
         private_parts.append(private_script)
@@ -7706,7 +7780,8 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '        if [[ "$PREFIX" == -* ]]; then',
         '            candidates=(-h --help --version)',
         '        else',
-        '            candidates=(' + ' '.join(_CLI_COMMANDS_NAMES) + ')',
+        '            if [[ "${words[2]}" == venv ]]; then candidates=(' + ' '.join(_workflow_commands('venv')) + ')',
+        '            else candidates=(' + ' '.join(_workflow_commands('docker')) + '); fi',
         '        fi',
         '        compadd -- "${candidates[@]}"',
         '        return',
@@ -7779,7 +7854,7 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
             '    end',
             '    test (count $tokens) -eq 3; and test "$tokens[3]" = (commandline -ct)',
             'end',
-            f"complete -c {name} -n '{base}_commands' -f -a '{' '.join(_CLI_COMMANDS_NAMES)}' -d 'Workspace command'",
+            f"complete -c {name} -n '{base}_commands' -f -a '{' '.join(_workflow_commands(workflow))}' -d 'Workspace command'",
             f'function {base}_action',
             '    set -l tokens (commandline -opc)',
             f'    test (count $tokens) -ge 3; and test "$tokens[2]" = {workflow}',
@@ -7839,7 +7914,7 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         *(['    if ($before.Count -ge 2 -and $before[1] -in @("docker", "venv")) {',
            '        if ($before[1] -eq "venv") { $optionSets = $nativeOptionSets }',
            '        $before = @($before[0]) + @($before | Select-Object -Skip 2)',
-           '        $commands = @('+', '.join(_completion_ps_quote(x) for x in _CLI_COMMANDS_NAMES)+')',
+           '        $commands = @($optionSets.Keys | Where-Object { $_ -ne "" })',
            '    }'] if native_options is not None else []),
         '    $action = if ($before.Count -ge 2) { $before[1] } else { "" }',
         '    $previous = if ($before.Count -ge 2) { $before[-1] } else { "" }',
@@ -7930,7 +8005,7 @@ def _run_completion_cli(args: list[str]) -> int:
             "init": _build_init_parser(workflow_prog, target),
             "setup": build_parser(f"{workflow_prog} setup", target, setup_command=True),
             **{name: _build_lifecycle_parser(name, workflow_prog, target)
-               for name in _LIFECYCLE_COMMANDS},
+               for name in _LIFECYCLE_COMMANDS[target]},
             **{name: _build_odoo_parser(name, workflow_prog)
                for name in _ODOO_COMMANDS},
             "psql": _build_psql_parser(workflow_prog),
@@ -7969,7 +8044,8 @@ odoo-compose venv run
 
 Open <http://localhost:8069> and initialize or restore the development database
 as needed. Run subsequent commands from the repository root. Odoo runs in the
-foreground; press `Ctrl+C` to stop it.
+foreground; press `Ctrl+C` to stop it. For managed background execution, use
+`odoo-compose venv start` and `odoo-compose venv stop` instead.
 
 Optionally install Mailpit and Restic into `workspace/bin/` with
 `odoo-compose venv setup --install-tools`."""
@@ -7991,8 +8067,9 @@ Press `Ctrl+C` in the running terminal to stop Odoo. To restart it, stop it
 and run the same command again."""
         dependency_update = ("After changing Python dependencies or adding addon sources, stop Odoo and\n"
                              "run `setup --sync --build` again, including any desired local layers.")
-        restore = """Stop Odoo with `Ctrl+C` in its running terminal before restoring its database
-and filestore:
+        restore = """Stop Odoo with `Ctrl+C` if running in the foreground, or use
+`odoo-compose venv stop` if running in the background, before restoring its
+database and filestore:
 
 ```bash
 odoo-compose venv restore-db workspace/odoo-backups/backup.dump
@@ -8017,6 +8094,9 @@ odoo-compose docker up --build
 Open <http://localhost:8069> and initialize or restore the development database
 as needed. Run subsequent commands from the repository root.
 The Docker workflow starts Odoo and PostgreSQL through Compose.
+Use `odoo-compose docker stop odoo` to stop only Odoo, or
+`odoo-compose docker start odoo` to start its existing container again.
+Use `up odoo` instead of `start odoo` after rebuilding or pulling a new image.
 To refresh only Odoo base images, use `odoo-compose docker setup --build --pull odoo`."""
         daily = """Run these commands from the repository root.
 
@@ -8033,11 +8113,13 @@ Start the workspace:
 odoo-compose docker up
 ```
 
-Stop the workspace (preserving data):
+Stop the workspace (preserving containers and data):
 
 ```bash
-odoo-compose docker down
-```"""
+odoo-compose docker stop
+```
+
+Use `odoo-compose docker down` to remove containers and networks while keeping data."""
         dependency_update = ("After changing Python dependencies or adding addon sources, run\n"
                              "`setup --sync` again, including any desired local layers,\n"
                              "then run `odoo-compose docker up --build`.")
@@ -8045,12 +8127,12 @@ odoo-compose docker down
 Keep PostgreSQL running for the restore operations:
 
 ```bash
-docker compose -f workspace/compose.yaml stop odoo
+odoo-compose docker stop odoo
 odoo-compose docker restore-db workspace/odoo-backups/backup.dump
 odoo-compose docker restore-filestore workspace/odoo-backups/filestore.tar.gz
 odoo-compose docker update --all
 odoo-compose docker neutralize
-docker compose -f workspace/compose.yaml up -d odoo
+odoo-compose docker up odoo
 ```"""
         stop_note = "Stop the Odoo service before restoring its database or filestore."
 
@@ -8772,10 +8854,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         if argv[0] == "completion":
             raise SystemExit(_run_completion_cli(argv[1:]))
         if argv[0] in _CLI_COMMANDS_NAMES:
-            parser.error(
-                "Missing workflow: use 'odoo-compose docker " + argv[0] +
-                "' or 'odoo-compose venv " + argv[0] + "'."
-            )
+            workflows = [f"'odoo-compose {target} {argv[0]}'"
+                         for target in ("docker", "venv") if argv[0] in _workflow_commands(target)]
+            parser.error("Missing workflow: use " + " or ".join(workflows) + ".")
         parser.error("Expected workflow 'docker' or 'venv' before the command.")
 
     target = argv[0]
@@ -8793,9 +8874,11 @@ def main(argv: Optional[list[str]] = None) -> None:
     if (argv[:1] and argv[0] in _CLI_COMMANDS_NAMES
             and not any(flag in argv[1:] for flag in ("--help", "-h", "--version"))):
         _logger.info(f"{target} {__version__}")
+    if argv[:1] and argv[0] in _CLI_COMMANDS_NAMES and argv[0] not in _workflow_commands(target):
+        build_parser(prog=prog, target=target).error(f"unrecognized arguments: {argv[0]}")
     if argv[:1] == ["init"]:
         raise SystemExit(_run_init_cli(target, argv[1:], prog))
-    if argv[:1] and argv[0] in _LIFECYCLE_COMMANDS:
+    if argv[:1] and argv[0] in _LIFECYCLE_COMMANDS[target]:
         raise SystemExit(_run_lifecycle_cli(target, argv[0], argv[1:], prog))
     if argv[:1] and argv[0] in _ODOO_COMMANDS:
         raise SystemExit(_run_odoo_cli(target, argv[0], argv[1:], prog))
