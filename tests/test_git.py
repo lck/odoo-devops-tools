@@ -56,6 +56,37 @@ class GitSourceSelection(WorkspaceTest):
                 self.assertTrue((ws / "odoo-addons/one/marker.txt").exists())
                 self.assertEqual((ws / "odoo/odoo-bin").exists(), need_odoo)
 
+    def test_inspect_effective_workspace(self):
+        for flow in ("docker", "venv"):
+            with self.subTest(flow=flow):
+                ws = self.root / f"runtime-{flow}"
+                self.project(
+                    "[odoo]\nversion = 19.0\n" + f"repo = {self.odoo}\nbranch = main\n"
+                    + f"[addons.one]\nrepo = {self.addon}\nbranch = main\n"
+                    + "[config]\ndb_name = effective_db\nhttp_port = 8071\ndb_password = private_value\n", ws,
+                )
+                ok(cli(flow, "setup", "-r", ws, "--sync", "--no-provisioning-log"))
+                addon = ws / "odoo-addons/one"
+                commit = git(addon, "rev-parse", "HEAD").strip()[:12]
+                (addon / "marker.txt").write_text("modified")
+                self.project(f"[workspace]\nroot = {ws.name}\n[odoo]\nversion = 19.0\n[config]\ndb_name = project_db\n", self.root)
+                (ws / "odoo-project.override.ini").write_text("[config]\ndb_name = ignored_db\n")
+                before = {p.relative_to(ws): (p.read_bytes(), p.stat().st_mtime_ns)
+                          for p in ws.rglob("*") if p.is_file()}
+                # Exercise routing from the project directory and direct workspace selection.
+                args = ("-r", ws) if flow == "docker" else ()
+                output = ok(cli(flow, "inspect", *args, cwd=self.root))
+                self.assertIn(str(ws.resolve()), output)
+                self.assertIn("effective_db", output)
+                self.assertIn("8071", output)
+                self.assertIn(f"{commit}, modified", output)
+                self.assertRegex(output, r"Source:\s+image" if flow == "docker" else r"Interpreter:\s+.+")
+                for value in ("private_value", "ignored_db", "project_db"):
+                    self.assertNotIn(value, output)
+                after = {p.relative_to(ws): (p.read_bytes(), p.stat().st_mtime_ns)
+                         for p in ws.rglob("*") if p.is_file()}
+                self.assertEqual(before, after)
+
     def test_explicit_sync_all_clones_odoo_even_in_image_mode(self):
         self.config()
         self.setup_ws("docker", "--sync", "all")

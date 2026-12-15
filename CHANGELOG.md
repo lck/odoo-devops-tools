@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Add `inspect` to display the effective workspace environment in both workflows.
+
 ## 1.29.2 (2026-12-15)
 
 ### Added

@@ -20,6 +20,7 @@ class GeneratedCompletions(WorkspaceTest):
                 self.assertIn("init", script)
                 self.assertIn("set-system-parameters", script)
                 self.assertIn("psql", script)
+                self.assertIn("inspect", script)
                 self.assertIn("install-tools", script)
                 self.assertIn("sync-force", script)
                 if shell == "fish":
@@ -88,6 +89,10 @@ class GeneratedCompletions(WorkspaceTest):
           [[ ${#COMPREPLY[@]} -eq 0 ]]
           COMP_WORDS=(odoo-compose venv stop work); COMP_CWORD=3; _odoo_compose_completion
           [[ ${#COMPREPLY[@]} -eq 0 ]]
+          COMP_WORDS=(odoo-compose venv inspect work); COMP_CWORD=3; _odoo_compose_completion
+          [[ ${#COMPREPLY[@]} -eq 0 ]]
+          COMP_WORDS=(odoo-compose venv inspect --ro); COMP_CWORD=3; _odoo_compose_completion
+          [[ " ${COMPREPLY[*]} " == *' --root '* ]]
           COMP_WORDS=(odoo-compose docker start --root work); COMP_CWORD=4; _odoo_compose_completion
           [[ " ${COMPREPLY[*]} " == *' workspace '* ]]
           COMP_WORDS=(odoo-compose venv setup work); COMP_CWORD=3; _odoo_compose_completion

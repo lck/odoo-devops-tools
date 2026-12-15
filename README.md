@@ -616,6 +616,8 @@ Use `odoo-compose <docker|venv> <command> --help` for command-specific help. Run
 <dd><p>Stop running services while preserving the runtime environment and data.</p></dd>
 <dt><a href="#status"><code>status</code></a></dt>
 <dd><p>Show the current runtime state.</p></dd>
+<dt><a href="#inspect"><code>inspect</code></a></dt>
+<dd><p>Inspect the effective workspace environment.</p></dd>
 <dt><a href="#run"><code>run</code></a></dt>
 <dd><p>Run Odoo in the foreground with optional additional arguments.</p></dd>
 <dt><a href="#shell"><code>shell</code></a></dt>
@@ -934,6 +936,24 @@ odoo-compose venv status [-r ROOT] [SERVICE ...]
 <dt><code>SERVICE</code></dt>
 <dd><p>Optional service names separated by spaces. Omit to select all services. Docker uses Compose service names; Venv currently supports only <code>odoo</code>.</p></dd>
 </dl>
+
+**Options**
+
+<dl class="cli-reference">
+<dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
+<dd><p>Select an existing workspace (overrides <code>[workspace] root</code> in the primary local INI).</p></dd>
+</dl>
+
+### `inspect`
+
+Inspect the effective workspace environment used by runtime commands, including configuration, paths, Odoo and addon sources, Git revisions and database settings. Read-only; no running services or recommended project layout required. Uses the same workspace selection as `status` and does not reload configuration overrides. Reports local settings and generated files, not live containers or Compose environment overrides.
+
+**Usage**
+
+```text
+odoo-compose docker inspect [-r ROOT]
+odoo-compose venv inspect [-r ROOT]
+```
 
 **Options**
 

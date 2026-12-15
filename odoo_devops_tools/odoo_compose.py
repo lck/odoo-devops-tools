@@ -228,6 +228,7 @@ _CLI_COMMANDS = (
     ("start", "Start existing Docker containers or native Odoo in the background"),
     ("stop", "Stop running services while preserving the runtime environment and data"),
     ("status", "Show the current runtime state"),
+    ("inspect", "Inspect the effective workspace environment"),
     ("run", "Run Odoo in the foreground with optional additional arguments"),
     ("shell", "Open an Odoo shell"),
     ("psql", "Open a PostgreSQL shell or execute SQL"),
@@ -3155,14 +3156,14 @@ def _get_optional_docker_host_port(cfg: dict[str, Any], key: str) -> Optional[in
     return port
 
 
-def _render_docker_compose_ports(cfg: dict[str, Any]) -> str:
+def _docker_compose_ports(cfg: dict[str, Any]) -> list[str]:
     """Render host-side ports for the generated local Docker Compose file."""
     host_http_port = (
         _get_optional_docker_host_port(cfg, "http_port")
         or _DEFAULT_DOCKER_HTTP_CONTAINER_PORT
     )
     ports = [
-        f'      - "{host_http_port}:{_DEFAULT_DOCKER_HTTP_CONTAINER_PORT}"',
+        f"{host_http_port}:{_DEFAULT_DOCKER_HTTP_CONTAINER_PORT}",
     ]
 
     host_gevent_port = _get_optional_docker_host_port(cfg, "gevent_port")
@@ -3181,10 +3182,14 @@ def _render_docker_compose_ports(cfg: dict[str, Any]) -> str:
 
     if host_async_port is not None:
         ports.append(
-            f'      - "{host_async_port}:{_DEFAULT_DOCKER_GEVENT_CONTAINER_PORT}"'
+            f"{host_async_port}:{_DEFAULT_DOCKER_GEVENT_CONTAINER_PORT}"
         )
 
-    return "\n".join(ports)
+    return ports
+
+
+def _render_docker_compose_ports(cfg: dict[str, Any]) -> str:
+    return "\n".join(f'      - "{port}"' for port in _docker_compose_ports(cfg))
 
 
 def render_docker_odoo_conf(
@@ -7651,6 +7656,171 @@ def _run_lifecycle_cli(target: str, action: str, args: list[str], prog: str) -> 
         return 1
 
 
+def _build_inspect_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} inspect", description="Inspect the effective workspace environment used by runtime commands.",
+    )
+    _add_workspace_arguments(parser, positional=False)
+    return parser
+
+
+def _inspect_source(path: Path) -> str:
+    """Report checkout metadata without refreshing the Git index or contacting a remote."""
+    if not path.is_dir():
+        return "missing"
+    if not (path / ".git").exists():
+        return "available (no Git metadata)"
+    if shutil.which("git") is None:
+        return "available (Git unavailable)"
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+             "--porcelain=v2", "--branch", "--untracked-files=normal"],
+            cwd=path, capture_output=True, text=True, errors="replace",
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        )
+    except OSError:
+        return "available (Git status unavailable)"
+    if result.returncode:
+        return "available (Git status unavailable)"
+    lines = result.stdout.splitlines()
+    branch = next((line[14:] for line in lines if line.startswith("# branch.head ")), "unknown")
+    commit = next((line[13:] for line in lines if line.startswith("# branch.oid ")), "unknown")
+    if re.fullmatch(r"[0-9a-f]{40,64}", commit):
+        commit = commit[:12]
+    status = "modified" if any(line and not line.startswith("# ") for line in lines) else "clean"
+    return f"{branch}, {commit}, {status}"
+
+
+def _run_inspect_cli(target: str, args: list[str], prog: str) -> int:
+    parser = _build_inspect_parser(prog)
+    opts = parser.parse_args(args)
+    root, ini = _existing_workspace(parser, opts, target)
+
+    try:
+        path_variables = _ini_path_variables(ini.parent, root)
+        cfg = load_project_config(ini, log_resolved=False, log_overrides=False,
+                                  path_variables=path_variables)
+        layout = Layout.from_root(root)
+        odoo_path = _resolve_odoo_path(layout, cfg.odoo)
+        layout = replace(layout, odoo_dir=odoo_path, data_dir=_resolve_workspace_path(
+            layout, cfg.config.get("data_dir", ""), layout.data_dir))
+        addons = []
+        for name, spec in cfg.addons.items():
+            source = _resolve_addon_path(layout, name, spec)
+            modules = source / spec.subdirectory if not spec.is_local else source
+            if source.is_dir() and modules.is_dir():
+                modules = _resolve_addon_modules_path(layout, name, spec)
+            addons.append((name, spec, source, modules))
+
+        docker = target == "docker"
+        if docker:
+            conf = _docker_odoo_conf_path(layout.docker_local_dir)
+            expected_text = render_docker_odoo_conf(
+                cfg, addons_path=_docker_runtime_addons_path(cfg, local=True), local_database=True)
+            project_name, _ = _resolve_docker_project_name(
+                _read_ini(ini, log_overrides=False, path_variables=path_variables), root)
+            ports = ", ".join(_docker_compose_ports(cfg.config))
+        else:
+            conf = layout.conf_path
+            expected_text = render_odoo_conf(cfg.config, layout, [item[3] for item in addons])
+
+        expected = configparser.ConfigParser(interpolation=None)
+        expected.read_string(expected_text)
+        actual = configparser.ConfigParser(interpolation=None)
+        if conf.is_file():
+            try:
+                actual.read_string(conf.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, configparser.Error):
+                raise _WorkspaceOperationError(f"Cannot read generated Odoo configuration: {conf}") from None
+            if not actual.has_section("options"):
+                raise _WorkspaceOperationError(f"Missing [options] in generated Odoo configuration: {conf}")
+
+        def field(label: str, value: Any) -> None:
+            print(f"  {label:<22} {_redact_url_secret(str(value))}")
+
+        def artifact(label: str, path: Path) -> None:
+            field(label, f"{path}" + (" (missing)" if not path.is_file() else ""))
+
+        print("Workspace")
+        field("Root:", root)
+        field("Effective INI:", ini)
+        field("Workflow:", target)
+        print("\nOdoo")
+        field("Configured version:", cfg.odoo.version)
+        if docker and not _docker_uses_workspace_odoo(cfg):
+            field("Source:", "image")
+        else:
+            field("Source:", "local" if cfg.odoo.is_local else "workspace")
+            field("Directory:", odoo_path)
+            artifact("odoo-bin:", odoo_path / "odoo-bin")
+            field("Checkout:", _inspect_source(odoo_path))
+
+        if docker:
+            print("\nDocker")
+            field("Project name:", project_name)
+            field("Base image:", cfg.docker.base_image)
+            field("PostgreSQL image:", f"postgres:{cfg.docker.postgres_version}")
+            field("Configured ports:", ports)
+            field("Mailpit:", f"enabled (port {cfg.docker.mailpit_webui_port})" if cfg.docker.mailpit_enabled else "disabled")
+            artifact("Compose file:", _docker_compose_path(layout))
+        else:
+            print("\nPython")
+            field("Configured version:", cfg.virtualenv.python_version)
+            artifact("Interpreter:", _venv_executable(layout.venv_dir))
+            venv_metadata = layout.venv_dir / "pyvenv.cfg"
+            if venv_metadata.is_file():
+                version = re.search(r"(?m)^version(?:_info)?\s*=\s*([0-9.]+)",
+                                    venv_metadata.read_text(encoding="utf-8", errors="replace"))
+                if version:
+                    field("Virtualenv version:", version.group(1))
+            field("Background log:", _native_runtime_paths(root)[2])
+
+        print("\nDatabase (workspace settings)")
+        field("Name:", _docker_default_db_name(cfg) if docker else cfg.config.get("db_name") or "not configured")
+        for label, key in (("Host:", "db_host"), ("Port:", "db_port"), ("User:", "db_user")):
+            field(label, expected.get("options", key, fallback="default"))
+
+        # Only display known, non-secret options, never the entire INI or generated config.
+        keys = ("db_name", "db_host", "db_port", "db_user", "http_enable", "http_interface",
+                "http_port", "gevent_port", "longpolling_port", "workers", "proxy_mode", "data_dir", "logfile")
+        print("\nOdoo configuration (generated)")
+        artifact("File:", conf)
+        if not actual.has_section("options"):
+            print("  No generated configuration; showing settings for the next setup.")
+        displayed = actual if actual.has_section("options") else expected
+        for key in keys:
+            if displayed.has_option("options", key):
+                field(key + ":", displayed.get("options", key))
+        print("  Addons path:")
+        for path in displayed.get("options", "addons_path", fallback="").split(","):
+            if path.strip():
+                print(f"    {_redact_url_secret(path.strip())}")
+        if displayed is actual:
+            changed = [key for key in (*keys, "addons_path")
+                       if actual.get("options", key, fallback=None) != expected.get("options", key, fallback=None)]
+            if changed:
+                print("  Different settings from the effective INI (next config generation):")
+                for key in changed:
+                    field(key + ":", expected.get("options", key, fallback="not configured"))
+
+        print("\nAddon sources (workspace settings)")
+        if not addons:
+            print("  None configured")
+        for name, spec, source, modules in addons:
+            kind = "local" if spec.is_local else "git"
+            status = _inspect_source(source)
+            field(name + ":", f"{kind}, {status}")
+            print(f"    {_redact_url_secret(str(modules))}" + (" (missing)" if not modules.is_dir() else ""))
+        return 0
+    except configparser.Error:
+        _logger.error("Could not inspect workspace: invalid configuration")
+        return 1
+    except Exception as exc:
+        _logger.error("Could not inspect workspace: %s", exc)
+        return 1
+
+
 def _completion_options(parser: argparse.ArgumentParser) -> list[str]:
     return list(dict.fromkeys(option for action in parser._actions for option in action.option_strings))
 
@@ -7727,7 +7897,7 @@ def _completion_bash(name: str, commands: list[str], options: dict[str, list[str
         '    fi',
         '    if [[ "$cur" == -* ]]; then',
         '        mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")',
-        '    elif [[ "$cmd" != @(' + '|'.join(_LIFECYCLE_COMMANDS['docker']) + ') ]]; then',
+        '    elif [[ "$cmd" != @(' + '|'.join((*_LIFECYCLE_COMMANDS['docker'], 'inspect')) + ') ]]; then',
         '        mapfile -t COMPREPLY < <(compgen -f -- "$cur")',
         '        compopt -o filenames 2>/dev/null || true',
         '    fi',
@@ -7809,7 +7979,7 @@ def _completion_zsh(name: str, commands: list[str], options: dict[str, list[str]
         '    esac',
         '    if [[ "$PREFIX" == -* ]]; then',
         '        compadd -- "${candidates[@]}"',
-        '    elif [[ "${words[3]}" != (' + '|'.join(_LIFECYCLE_COMMANDS['docker']) + ') ]]; then',
+        '    elif [[ "${words[3]}" != (' + '|'.join((*_LIFECYCLE_COMMANDS['docker'], 'inspect')) + ') ]]; then',
         '        _files',
         '    fi',
         '}',
@@ -7859,7 +8029,7 @@ def _completion_fish(name: str, commands: list[str], options: dict[str, list[str
             # For the workflow root, allow --help / --version before the action.
             if not cmd:
                 continue
-            if cmd in _LIFECYCLE_COMMANDS[workflow]:
+            if cmd in (*_LIFECYCLE_COMMANDS[workflow], "inspect"):
                 output.append(f"complete -c {name} -n '{base}_action {cmd}' -f")
             for opt in opts:
                 if opt.startswith('--'):
@@ -7931,7 +8101,7 @@ def _completion_powershell(name: str, commands: list[str], options: dict[str, li
         '        return',
         '    } elseif ($wordToComplete.StartsWith("-")) {',
         '        $candidates = if ($optionSets.ContainsKey($action)) { $optionSets[$action] } else { $optionSets[""] }',
-        '    } elseif ($action -notin @(' + ', '.join(_completion_ps_quote(cmd) for cmd in _LIFECYCLE_COMMANDS['docker']) + ')) {',
+        '    } elseif ($action -notin @(' + ', '.join(_completion_ps_quote(cmd) for cmd in (*_LIFECYCLE_COMMANDS['docker'], 'inspect')) + ')) {',
         '        $pathType = "file"',
         '    }',
         '    foreach ($candidate in $candidates) {',
@@ -8003,6 +8173,7 @@ def _run_completion_cli(args: list[str]) -> int:
                for name in _LIFECYCLE_COMMANDS[target]},
             **{name: _build_odoo_parser(name, workflow_prog)
                for name in _ODOO_COMMANDS},
+            "inspect": _build_inspect_parser(workflow_prog),
             "psql": _build_psql_parser(workflow_prog),
             "neutralize": _build_neutralize_parser(workflow_prog),
             "set-system-parameters": _build_set_system_parameters_parser(workflow_prog),
@@ -8888,10 +9059,10 @@ def main(argv: Optional[list[str]] = None) -> None:
     original_argv = [sys.argv[0], *argv]
     argv = argv[1:]
 
-    # Keep psql stdout clean for SQL results; other commands retain their existing logging.
+    # Keep stdout clean for SQL results and workspace inspection.
     logging.basicConfig(
-        level=logging.INFO,
-        stream=sys.stderr if argv[:1] == ["psql"] else sys.stdout,
+        level=logging.WARNING if argv[:1] == ["inspect"] else logging.INFO,
+        stream=sys.stderr if argv and argv[0] in ("psql", "inspect") else sys.stdout,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     # --help, --version and completion should remain clean and side-effect free.
@@ -8906,6 +9077,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         raise SystemExit(_run_lifecycle_cli(target, argv[0], argv[1:], prog))
     if argv[:1] and argv[0] in _ODOO_COMMANDS:
         raise SystemExit(_run_odoo_cli(target, argv[0], argv[1:], prog))
+    if argv[:1] == ["inspect"]:
+        raise SystemExit(_run_inspect_cli(target, argv[1:], prog))
     if argv[:1] == ["psql"]:
         raise SystemExit(_run_psql_cli(target, argv[1:], prog))
     if argv[:1] == ["neutralize"]:
