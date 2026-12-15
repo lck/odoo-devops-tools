@@ -65,7 +65,8 @@ class GitSourceSelection(WorkspaceTest):
                     + f"[addons.one]\nrepo = {self.addon}\nbranch = main\n"
                     + "[config]\ndb_name = effective_db\nhttp_port = 8071\ndb_password = private_value\n", ws,
                 )
-                ok(cli(flow, "setup", "-r", ws, "--sync", "--no-provisioning-log"))
+                setup_flags = ("--no-provisioning-log",) if flow == "docker" else ()
+                ok(cli(flow, "setup", "-r", ws, "--sync", *setup_flags))
                 addon = ws / "odoo-addons/one"
                 commit = git(addon, "rev-parse", "HEAD").strip()[:12]
                 (addon / "marker.txt").write_text("modified")
@@ -75,11 +76,25 @@ class GitSourceSelection(WorkspaceTest):
                           for p in ws.rglob("*") if p.is_file()}
                 # Exercise routing from the project directory and direct workspace selection.
                 args = ("-r", ws) if flow == "docker" else ()
-                output = ok(cli(flow, "inspect", *args, cwd=self.root))
+                output = ok(cli(flow, "inspect", *args, cwd=self.root,
+                                env={"RESTIC_BIN": ws / "missing-restic"}))
                 self.assertIn(str(ws.resolve()), output)
                 self.assertIn("effective_db", output)
                 self.assertIn("8071", output)
-                self.assertIn(f"{commit}, modified", output)
+                self.assertRegex(output, rf"one\s+git\s+main\s+{commit}\s+modified")
+                self.assertIn(str(addon.resolve()), output)
+                for section in ("Directories", "Artifacts", "Last provisioning"):
+                    self.assertIn("\n" + section + "\n", output)
+                if flow == "docker":
+                    self.assertRegex(output, r"Docker Compose:\s+available")
+                    self.assertIn("Docker volume (odoo-data)", output)
+                    self.assertIn("Not recorded", output)
+                else:
+                    self.assertRegex(output, r"Managed Python:\s+true")
+                    self.assertRegex(output, r"Working tree:\s+clean")
+                    self.assertRegex(output, r"Dependency lock:\s+missing")
+                    self.assertRegex(output, r"Restic:\s+not available")
+                    self.assertRegex(output, r"Timestamp:\s+\d{4}-\d{2}-\d{2}")
                 self.assertRegex(output, r"Source:\s+image" if flow == "docker" else r"Interpreter:\s+.+")
                 for value in ("private_value", "ignored_db", "project_db"):
                     self.assertNotIn(value, output)

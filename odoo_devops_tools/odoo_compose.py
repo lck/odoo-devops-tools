@@ -7664,14 +7664,14 @@ def _build_inspect_parser(prog: str) -> argparse.ArgumentParser:
     return parser
 
 
-def _inspect_source(path: Path) -> str:
+def _inspect_source(path: Path) -> tuple[str, str, str]:
     """Report checkout metadata without refreshing the Git index or contacting a remote."""
     if not path.is_dir():
-        return "missing"
+        return "-", "-", "missing"
     if not (path / ".git").exists():
-        return "available (no Git metadata)"
+        return "-", "-", "available (no Git metadata)"
     if shutil.which("git") is None:
-        return "available (Git unavailable)"
+        return "-", "-", "available (Git unavailable)"
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
@@ -7680,16 +7680,16 @@ def _inspect_source(path: Path) -> str:
             env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
         )
     except OSError:
-        return "available (Git status unavailable)"
+        return "-", "-", "available (Git status unavailable)"
     if result.returncode:
-        return "available (Git status unavailable)"
+        return "-", "-", "available (Git status unavailable)"
     lines = result.stdout.splitlines()
     branch = next((line[14:] for line in lines if line.startswith("# branch.head ")), "unknown")
     commit = next((line[13:] for line in lines if line.startswith("# branch.oid ")), "unknown")
     if re.fullmatch(r"[0-9a-f]{40,64}", commit):
         commit = commit[:12]
     status = "modified" if any(line and not line.startswith("# ") for line in lines) else "clean"
-    return f"{branch}, {commit}, {status}"
+    return branch, commit, status
 
 
 def _run_inspect_cli(target: str, args: list[str], prog: str) -> int:
@@ -7754,7 +7754,16 @@ def _run_inspect_cli(target: str, args: list[str], prog: str) -> int:
             field("Source:", "local" if cfg.odoo.is_local else "workspace")
             field("Directory:", odoo_path)
             artifact("odoo-bin:", odoo_path / "odoo-bin")
-            field("Checkout:", _inspect_source(odoo_path))
+            if not cfg.odoo.is_local:
+                repo = cfg.odoo.repo
+                # Avoid displaying URL query credentials as well as userinfo.
+                if "://" in repo:
+                    repo = re.split(r"[?#]", repo, maxsplit=1)[0]
+                field("Configured repository:", repo)
+            branch, commit, status = _inspect_source(odoo_path)
+            field("Branch:", branch)
+            field("Commit:", commit)
+            field("Working tree:", status)
 
         if docker:
             print("\nDocker")
@@ -7767,6 +7776,9 @@ def _run_inspect_cli(target: str, args: list[str], prog: str) -> int:
         else:
             print("\nPython")
             field("Configured version:", cfg.virtualenv.python_version)
+            field("Managed Python:", str(cfg.virtualenv.managed_python).lower())
+            field("Virtualenv:", layout.venv_dir)
+            field("Wheelhouse:", layout.wheelhouse_dir)
             artifact("Interpreter:", _venv_executable(layout.venv_dir))
             venv_metadata = layout.venv_dir / "pyvenv.cfg"
             if venv_metadata.is_file():
@@ -7807,11 +7819,70 @@ def _run_inspect_cli(target: str, args: list[str], prog: str) -> int:
         print("\nAddon sources (workspace settings)")
         if not addons:
             print("  None configured")
-        for name, spec, source, modules in addons:
-            kind = "local" if spec.is_local else "git"
-            status = _inspect_source(source)
-            field(name + ":", f"{kind}, {status}")
-            print(f"    {_redact_url_secret(str(modules))}" + (" (missing)" if not modules.is_dir() else ""))
+        else:
+            rows = []
+            for name, spec, source, modules in addons:
+                branch, commit, status = _inspect_source(source)
+                if not modules.is_dir():
+                    status = "missing"
+                elif status == "available (no Git metadata)" and spec.is_local:
+                    status = "available"
+                rows.append((name, "local" if spec.is_local else "git", branch, commit, status))
+            header = ("NAME", "SOURCE", "BRANCH", "COMMIT", "STATUS")
+            widths = [max(len(row[i]) for row in [header, *rows]) for i in range(len(header) - 1)]
+            for row, modules in zip([header, *rows], [None, *(item[3] for item in addons)]):
+                print("  " + "  ".join(_redact_url_secret(value).ljust(width)
+                                       for value, width in zip(row[:-1], widths)) + "  " + row[-1])
+                if modules is not None:
+                    print(f"    {_redact_url_secret(str(modules))}" + (" (missing)" if not modules.is_dir() else ""))
+
+        print("\nDirectories")
+        field("Odoo:", "image" if docker and not _docker_uses_workspace_odoo(cfg) else odoo_path)
+        field("Addons:", layout.addons_root)
+        field("Configuration:", conf.parent)
+        field("Data:", "Docker volume (odoo-data)" if docker else layout.data_dir)
+        field("Logs:", "Docker container logs" if docker else _native_runtime_paths(root)[2].parent)
+        field("Backups:", layout.backups_dir)
+
+        if not docker:
+            print("\nTools")
+            for name, path in (("mailpit", _native_tool_executable(root, "mailpit")),
+                               ("restic", Path(_workspace_restic_executable(root, os.environ)))):
+                if path.is_absolute() and path.is_file():
+                    version = _native_tool_version(name, path)
+                    if version and name == "mailpit":
+                        version = "v" + version
+                    field(name.capitalize() + ":", f"{version or 'version unknown'} ({path})")
+                else:
+                    field(name.capitalize() + ":", "not available")
+
+        print("\nArtifacts")
+        field("Effective INI:", "available" if ini.is_file() else "missing")
+        field("Odoo configuration:", "available" if conf.is_file() else "missing")
+        if docker:
+            field("Docker Compose:", "available" if _docker_compose_path(layout).is_file() else "missing")
+            field("Docker build:", "available" if _dockerfile_path(layout.docker_local_dir).is_file() else "missing")
+            field("Docker deploy:", "available" if _dockerfile_path(layout.docker_deploy_dir).is_file() else "not generated")
+        else:
+            field("Virtualenv:", "available" if _venv_executable(layout.venv_dir).is_file() else "missing")
+            field("Wheelhouse:", "available" if layout.wheelhouse_dir.is_dir() else "missing")
+            field("Dependency lock:", "available" if (layout.wheelhouse_dir / "all-requirements.lock.txt").is_file() else "missing")
+
+        print("\nLast provisioning")
+        last_path = layout.state_dir / "last-provisioning.json"
+        if not last_path.is_file():
+            print("  Not recorded")
+        else:
+            try:
+                record = json.loads(last_path.read_text(encoding="utf-8"))
+                if not isinstance(record, dict):
+                    raise ValueError("Invalid provisioning record")
+            except (OSError, ValueError):
+                print("  Record unavailable")
+            else:
+                field("Timestamp:", record.get("finished_at") or record.get("started_at") or "unknown")
+                field("Version:", str(record.get("version") or "unknown").removeprefix("odt-env-"))
+                field("Status:", record.get("status") or "unknown")
         return 0
     except configparser.Error:
         _logger.error("Could not inspect workspace: invalid configuration")
