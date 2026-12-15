@@ -308,7 +308,7 @@ class IniSourceTests(WorkspaceTest):
                     self.assertEqual(original, effective.read_bytes())
                     self.assertIn("http_port = 8071", (workspace / "odoo-configs/odoo-server.conf").read_text(encoding="utf-8"))
 
-                local = workspace / "odoo-project-local.ini"
+                local = workspace / "odoo-project.override.ini"
                 local.write_text("[config]\ndb_name = local_db\n", encoding="utf-8")
                 extra = workspace / "extra.ini"
                 extra.write_text("[config]\nhttp_port = 8072\n", encoding="utf-8")
@@ -330,7 +330,7 @@ class IniSourceTests(WorkspaceTest):
                 self.assertIn("http_port = 8072", effective.read_text(encoding="utf-8"))
                 before = effective.read_bytes()
                 local.write_text("[config]\ndb_name = changed_db\n", encoding="utf-8")
-                output = ok(cli(workflow, "setup", cwd=workspace))
+                output = ok(cli(workflow, "setup", workspace, cwd=workspace))
                 self.assertIn(f"Using existing workspace configuration: {effective.resolve()}", output)
                 self.assertIn(f"layer #1: {effective.resolve()}", output)
                 self.assertNotIn("Including configuration:", output)
@@ -622,7 +622,7 @@ def test_system_parameters_layers_and_overrides(tmp_path, workflow):
     ok(cli(workflow, "init", project, "--set", "system_parameters:web.base.url=x"))
     source = project / "odoo-project.ini"
     source.write_text(source.read_text(encoding="utf-8") + "\n[vars]\nbase_url = https://example.test\n", encoding="utf-8")
-    layer = project / "odoo-project-local.ini"
+    layer = project / "odoo-project.override.ini"
     layer.write_text("[system_parameters]\nweb.base.url = ${vars:base_url}\nreport.url = local-only-value\n", encoding="utf-8")
     output = ok(cli(workflow, "setup", "-i", layer, "--set", "system_parameters:custom.setting=override-private-value", cwd=project))
     workspace = project / "workspace"
@@ -676,3 +676,58 @@ def test_db_name_default_policies(tmp_path):
     assert odt._docker_default_db_name(cfg) == "odoo"
     with pytest.raises(Exception, match="Native database commands require"):
         odt._native_default_db_name(cfg)
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_automatic_override_configuration(tmp_path, workflow):
+    base = tmp_path / "odoo-project.ini"
+    base.write_text(DEFAULT_INI + "[workspace]\nroot = workspace\n"
+                    "[vars]\nport = 8069\n[config]\ndb_name = base_db\n"
+                    "http_port = ${vars:port}\n", encoding="utf-8")
+    override = tmp_path / "odoo-project.override.ini"
+    override.write_text("[workspace]\nroot = ignored\n[vars]\nport = 8070\n"
+                        "[config]\ndb_name = override_db\n", encoding="utf-8")
+    prod = tmp_path / "odoo-project.prod.ini"
+    prod.write_text("[config]\ndb_name = prod_db\n", encoding="utf-8")
+    original = {p: p.read_bytes() for p in (base, override, prod)}
+    workspace = tmp_path / "workspace"
+    effective = workspace / "odoo-project.ini"
+    for args, db, port, layers in (
+        ((), "override_db", "8070", (override,)),
+        (("-i", override), "override_db", "8070", (override,)),
+        ((base,), "base_db", "8069", ()),
+        (("-i", prod), "prod_db", "8069", (prod,)),
+        (("-i", override, "-i", prod), "prod_db", "8070", (override, prod)),
+        (("-e", "port=8071", "-S", "config:db_name=cli_db"), "cli_db", "8071", (override,)),
+    ):
+        output = ok(cli(workflow, "setup", *args, cwd=tmp_path))
+        cp = odt._read_ini(effective)
+        assert cp.get("config", "db_name") == db
+        assert cp.get("config", "http_port") == port
+        assert output.count("Including configuration:") == len(layers)
+        for layer in layers:
+            assert f"Including configuration: {layer.resolve()}" in output
+        assert not (tmp_path / "ignored").exists()
+    before = effective.read_bytes()
+    ok(cli(workflow, "setup", workspace, cwd=tmp_path))
+    assert effective.read_bytes() == before
+    for path, content in original.items():
+        assert path.read_bytes() == content
+    override.unlink()
+    output = ok(cli(workflow, "setup", cwd=tmp_path))
+    assert "Including configuration:" not in output
+    assert odt._read_ini(effective).get("config", "http_port") == "8069"
+
+
+@pytest.mark.parametrize("workflow", ["docker", "venv"])
+def test_automatic_override_uses_selected_root(tmp_path, workflow):
+    root = tmp_path / "selected"
+    root.mkdir()
+    base = root / "odoo-project.ini"
+    base.write_text(DEFAULT_INI + "[config]\ndb_name = base_db\n", encoding="utf-8")
+    (tmp_path / "odoo-project.override.ini").write_text("[config]\ndb_name = wrong_db\n", encoding="utf-8")
+    override = root / "odoo-project.override.ini"
+    override.write_text("[config]\ndb_name = selected_db\n", encoding="utf-8")
+    output = ok(cli(workflow, "setup", "-r", root, cwd=tmp_path))
+    assert f"Including configuration: {override.resolve()}" in output
+    assert odt._read_ini(base).get("config", "db_name") == "selected_db"

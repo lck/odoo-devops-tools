@@ -65,6 +65,7 @@ _URL_INI_TIMEOUT_SECONDS = 30
 _URL_INI_MAX_BYTES = 1024 * 1024
 
 _DEFAULT_PROJECT_INI_NAME = "odoo-project.ini"
+_DEFAULT_PROJECT_OVERRIDE_INI_NAME = "odoo-project.override.ini"
 
 _BUNDLE_FORMAT = "odt-env-workspace-bundle"
 _BUNDLE_FORMAT_VERSION = 1
@@ -6200,7 +6201,8 @@ Examples:
     _add_workspace_arguments(parser, setup=True)
     parser.add_argument(
         "-i", "--include", dest="include_inis", action="append", default=[], metavar="INI",
-        help="Include an additional project INI layer; repeat for multiple layers.",
+        help=("Include an additional project INI layer; repeat for multiple layers. "
+              "Without ROOT|INI or --include, odoo-project.override.ini is loaded automatically if present."),
     )
 
     _add_ini_override_options(parser, target)
@@ -8151,7 +8153,7 @@ addons/                     # Custom addon sources
 third-party/                # Vendored external addon sources
 neutralize/                 # Project-specific neutralization SQL scripts
 odoo-project.ini            # Shared configuration
-odoo-project-local.ini      # Optional local overrides (ignored)
+odoo-project.override.ini   # Optional local overrides (ignored)
 workspace/                  # Generated, ignored
     odoo-project.ini        # Effective configuration
 .gitignore
@@ -8185,8 +8187,8 @@ configure the native PostgreSQL connection in the shared or local INI.
 
 ## Configuration layers
 
-Keep shared settings in `odoo-project.ini`. For personal
-settings, optionally create `odoo-project-local.ini`, for example:
+Keep shared settings in `odoo-project.ini`. For machine-specific
+settings, optionally create `odoo-project.override.ini` beside it:
 
 ```ini
 [config]
@@ -8194,18 +8196,33 @@ db_name = my_project_dev
 http_port = 8070
 ```
 
-Keep real credentials in the ignored local INI, not in the shared file.
-From the repository root, apply the shared and local settings:
+Keep real credentials in the ignored override INI, not in the shared file.
+From the repository root, setup automatically applies both files:
 
 ```bash
-odoo-compose {target} setup -i odoo-project-local.ini --sync --build
+odoo-compose {target} setup --sync --build
 ```
+
+To select configuration explicitly:
+
+```bash
+# Base + override (same as implicit setup)
+odoo-compose {target} setup -i odoo-project.override.ini
+
+# Base only (ignore the automatic override)
+odoo-compose {target} setup odoo-project.ini
+
+# Base + production layer, if you have created that file
+odoo-compose {target} setup -i odoo-project.prod.ini
+```
+
+An explicit INI, workspace directory or `-i` disables automatic loading.
 
 The source INI declares `[workspace] root = workspace`. Setup saves the
 result as `workspace/odoo-project.ini`; runtime commands use that effective
-configuration. Setup from the repository root reapplies the source INI, so
-include any desired local layers each time. Use `setup workspace` to reuse
-the existing effective configuration without reapplying source layers.
+configuration. Setup from the repository root reapplies the source and
+optional override. Use `setup workspace` to reuse the existing effective
+configuration without reapplying source layers.
 
 ## Daily development
 
@@ -8377,7 +8394,7 @@ db_password = odoo
 
     files = {
         ".gitignore": """# Generated workspace files and local configuration.
-/odoo-project-local.ini
+/odoo-project.override.ini
 /workspace/
 
 # Python bytecode generated during development.
@@ -8475,6 +8492,10 @@ def _prepare_setup_source(
                 declared or local_primary.parent,
                 "[workspace] root" if declared else "current working directory" if implicit_ini else "INI directory",
             )
+    if implicit_ini and positional_root is None and not include_inis and local_primary is not None:
+        override_path = local_primary.parent / _DEFAULT_PROJECT_OVERRIDE_INI_NAME
+        if override_path.is_file():
+            include_inis.append(str(override_path))
     raw_sources = [raw_ini] + include_inis
     if root_override is None:
         root_override = _workspace_root_for_explicit_sources(parser, raw_sources, args.root)

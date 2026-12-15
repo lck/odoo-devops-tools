@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Support automatic project configuration overrides via `odoo-project.override.ini`.
+
 ## 1.29.1 (2026-12-15)
 
 ### Fixed

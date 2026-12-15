@@ -131,7 +131,7 @@ my-project/
 ├── third-party/               # Vendored external addons (tracked)
 ├── neutralize/                # Neutralization scripts (tracked)
 ├── odoo-project.ini           # Shared configuration (tracked)
-├── odoo-project-local.ini     # Optional local overrides (ignored)
+├── odoo-project.override.ini  # Optional local overrides (ignored)
 ├── workspace/                 # Entirely generated, ignored
 │   ├── bin/                   # Optional native helper tools
 │   ├── docker/                # Docker artifacts
@@ -149,27 +149,7 @@ my-project/
 └── README.md
 ```
 
-[`setup`](#setup) combines the shared `odoo-project.ini` with any local settings you include using `-i odoo-project-local.ini`. The result is saved in `workspace/odoo-project.ini` and used by runtime commands. Use [`setup workspace`](#setup) if you want to keep those settings without reapplying the original files.
-
-#### Local configuration (`odoo-project-local.ini`)
-
-Use `odoo-project-local.ini` for settings specific to your machine, such as a different database name or HTTP port, without changing the shared `odoo-project.ini`:
-
-```ini
-[config]
-db_name = my_project_dev
-http_port = 8070
-```
-
-Include the local file when you apply the shared configuration:
-
-```bash
-odoo-compose venv setup -i odoo-project-local.ini
-```
-
-Use the same `-i` option with Docker. Include the local file again whenever you reapply `odoo-project.ini`; it is not loaded automatically.
-
-Run the following examples from the project root. With `[workspace] root = workspace` in `odoo-project.ini`, you do not need to specify the workspace each time. Use `${project}` to refer to files in your project, wherever the workspace is located (see [Built-in path variables](#built-in-path-variables)).
+[`setup`](#setup) combines the shared `odoo-project.ini` with the optional [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini). The result is saved in `workspace/odoo-project.ini` and used by runtime commands. Use [`setup workspace`](#setup) if you want to keep those settings without reapplying the original files.
 
 ### Addon sources
 
@@ -266,11 +246,7 @@ If you prefer, create the initial database from the command line instead of the 
 odoo-compose docker run -i base --without-demo=all --stop-after-init
 ```
 
-To use your own local settings when setting up the workspace:
-
-```bash
-odoo-compose docker setup -i odoo-project-local.ini --sync --build
-```
+Local overrides in [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini) are applied automatically by setup.
 
 By default, Docker services restart automatically with `restart: unless-stopped`. If you do not want your development environment to start again after restarting your machine or Docker, set `restart = no` in `[docker]`, or change the effective configuration directly:
 
@@ -376,7 +352,7 @@ odoo-compose venv init my-project
 cd my-project
 ```
 
-Check the PostgreSQL settings in the generated `odoo-project.ini` before setting up the workspace. Make sure PostgreSQL is running and your database user exists. Keep real credentials in your ignored `odoo-project-local.ini`.
+Check the PostgreSQL settings in the generated `odoo-project.ini` before setting up the workspace. Make sure PostgreSQL is running and your database user exists. Keep real credentials in your ignored [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini).
 
 ```bash
 odoo-compose venv setup --sync --build
@@ -385,11 +361,7 @@ odoo-compose venv start
 
 Odoo runs in the background using `workspace/odoo-configs/odoo-server.conf`. Open [http://localhost:8069](http://localhost:8069) to access it, or use [`stop`](#stop) to stop it. To run Odoo in the foreground instead, use [`run`](#run) and press Ctrl+C to stop it.
 
-To use your own local settings when setting up the workspace:
-
-```bash
-odoo-compose venv setup -i odoo-project-local.ini --sync --build
-```
+Local overrides in [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini) are applied automatically by setup.
 
 ### 2.1. Adding extra addons
 
@@ -428,7 +400,7 @@ odoo-compose venv setup --sync --build
 
 ## 3. Managing Python requirements
 
-If your project needs additional Python packages or different versions from those specified by Odoo or its addons, customize the `[virtualenv]` section in `odoo-project.ini` or `odoo-project-local.ini`. These settings work with both Docker and Venv:
+If your project needs additional Python packages or different versions from those specified by Odoo or its addons, customize the `[virtualenv]` section in `odoo-project.ini` or [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini). These settings work with both Docker and Venv:
 
 - `requirements` — add packages or choose specific versions, taking precedence over collected requirements and matching constraints.
 - `constraints` — limit which versions may be installed without adding packages on their own.
@@ -678,7 +650,7 @@ Use `odoo-compose <docker|venv> <command> --help` for command-specific help. Run
 
 ### `init`
 
-Create the [recommended project layout](#recommended-project-layout) for either workflow. This prepares the project files and directories without initializing Git, fetching sources, provisioning a workspace or starting services. You can use an existing directory, but the command stops before writing anything if a file it would generate already exists. Customize `odoo-project.ini` with `--set` and `--extra-var`, and keep credentials in the ignored `odoo-project-local.ini`.
+Create the [recommended project layout](#recommended-project-layout) for either workflow. This prepares the project files and directories without initializing Git, fetching sources, provisioning a workspace or starting services. You can use an existing directory, but the command stops before writing anything if a file it would generate already exists. Customize `odoo-project.ini` with `--set` and `--extra-var`, and keep credentials in the ignored [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini).
 
 **Usage**
 
@@ -739,7 +711,7 @@ odoo-compose venv setup [ROOT|INI] [OPTIONS]
 <dt><code>-r</code>, <code>--root</code> <i>ROOT</i></dt>
 <dd><p>Workspace root (created if needed when provisioning from an explicit INI or bundle). Defaults to the positional workspace, <code>[workspace] root</code> in the primary local INI, its directory or the current directory.</p></dd>
 <dt><code>-i</code>, <code>--include</code> <i>INI</i></dt>
-<dd><p>Include another INI layer; repeatable, with later layers taking precedence. The primary INI is the first layer; include layers cannot change ROOT.</p></dd>
+<dd><p>Include another INI layer; repeatable, with later layers taking precedence. The primary INI is the first layer; include layers cannot change ROOT. If neither a positional ROOT|INI nor <code>--include</code> is given, setup automatically includes <a href="#configuration-override-odoo-projectoverrideini"><code>odoo-project.override.ini</code></a> next to the default INI, if present.</p></dd>
 <dt><code>-e</code>, <code>--extra-var</code> <i>KEY=VALUE</i></dt>
 <dd><p>Override or inject a <code>[vars]</code> value; repeatable.</p></dd>
 <dt><code>-S</code>, <code>--set</code> <i>SECTION:KEY=VALUE</i></dt>
@@ -822,9 +794,12 @@ Tools are downloaded from their official GitHub releases for Linux, macOS or Win
 **Examples**
 
 ```bash
-# Reapply shared and local configuration:
-odoo-compose docker setup -i odoo-project-local.ini --sync --build
-odoo-compose venv setup -i odoo-project-local.ini --sync --build
+# Reapply shared and automatic override configuration:
+odoo-compose docker setup --sync --build
+odoo-compose venv setup --sync --build
+
+# Explicitly select a layer (no automatic override):
+odoo-compose docker setup -i odoo-project.prod.ini --sync --build
 
 # Reuse effective configuration:
 odoo-compose venv setup workspace --sync
@@ -1475,7 +1450,7 @@ The command processes directories in the listed order and runs SQL files in file
 Neutralization scripts accept `${section:option}` references to the effective configuration (`workspace/odoo-project.ini` in the recommended layout), including `[vars]` references.
 Each reference is inserted as a **quoted PostgreSQL text literal**—do **not** surround it with SQL quotes.
 
-In `odoo-project.ini` (or `odoo-project-local.ini`):
+In `odoo-project.ini` (or [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini)):
 
 ```ini
 [vars]
@@ -1565,11 +1540,136 @@ Supported INI sections (only `[odoo]` is required):
 ### General rules
 
 - Explicit local project files can have any filename. [`setup`](#setup) saves the effective configuration as `ROOT/odoo-project.ini` for both workflows. See [choosing a workspace directory](#choosing-a-workspace-directory).
-- `-i / --include` adds INI layers in order; later layers override earlier ones, including entire multiline values.
+- `-i / --include` adds INI layers in order; later layers override earlier ones, including entire multiline values. Without a positional `ROOT|INI` or `--include`, setup automatically includes the optional [`odoo-project.override.ini`](#configuration-override-odoo-projectoverrideini).
 - Use `${section:option}` for INI interpolation and `${vars:name}` for reusable values. Escape references with a backslash (e.g. `\${section:key}` or `\${project}`) to keep them literal.
 - `-e / --extra-var KEY=VALUE` overrides or injects `[vars]` values.
 - `-S / --set SECTION:KEY=VALUE` overrides or creates supported options. Structured sections accept documented keys only; `[config]` accepts standard Odoo options except `addons_path`, and `[system_parameters]` accepts arbitrary parameter names.
 - Lists such as `requirements`, `constraints`, `build_constraints`, `requirements_ignore` and `paths` use multiline values.
+
+### Configuration override (`odoo-project.override.ini`)
+
+Keep shared settings in `odoo-project.ini` and machine-specific settings in the optional, Git-ignored `odoo-project.override.ini`.
+
+Assume the following configuration files in the project directory:
+
+```text
+odoo-project.ini
+odoo-project.override.ini
+odoo-project.prod.ini
+```
+
+The following examples use Venv, but the same rules apply to Docker.
+
+#### Automatic loading
+
+```bash
+odoo-compose venv setup
+```
+
+Loads:
+
+- ✅ `odoo-project.ini`
+- ✅ `odoo-project.override.ini`
+- ❌ `odoo-project.prod.ini`
+
+#### Explicit base configuration
+
+```bash
+odoo-compose venv setup odoo-project.ini
+```
+
+Loads:
+
+- ✅ `odoo-project.ini`
+- ❌ `odoo-project.override.ini`
+- ❌ `odoo-project.prod.ini`
+
+#### Explicit override
+
+```bash
+odoo-compose venv setup -i odoo-project.override.ini
+```
+
+Loads:
+
+- ✅ `odoo-project.ini`
+- ✅ `odoo-project.override.ini`
+- ❌ `odoo-project.prod.ini`
+
+#### Environment-specific configuration
+
+```bash
+odoo-compose venv setup -i odoo-project.prod.ini
+```
+
+Loads:
+
+- ✅ `odoo-project.ini`
+- ❌ `odoo-project.override.ini`
+- ✅ `odoo-project.prod.ini`
+
+#### Multiple configuration layers
+
+```bash
+odoo-compose venv setup -i odoo-project.override.ini -i odoo-project.prod.ini
+```
+
+Loads:
+
+- ✅ `odoo-project.ini`
+- ✅ `odoo-project.override.ini`
+- ✅ `odoo-project.prod.ini`
+
+Configuration layers are merged in the specified order, with later values taking precedence.
+
+#### Configuration loading rules
+
+- Automatic loading applies only to `setup`.
+- The override file must be located next to the default `odoo-project.ini`.
+- Specifying a positional `ROOT|INI` or `-i` disables automatic override loading.
+- `--extra-var` and `--set` are applied after all configuration layers.
+- Runtime commands and bundle restore do not load automatic overrides.
+
+#### Separate project and workspace directories
+
+A separate workspace directory is recommended. When the project and workspace directories are separate, the original project INIs remain unchanged. The merged configuration is saved to `workspace/odoo-project.ini`. Set `[workspace] root = workspace` in the shared `odoo-project.ini`.
+
+```text
+my-project/
+├── odoo-project.ini
+├── odoo-project.override.ini
+└── workspace/
+    └── odoo-project.ini
+```
+
+```bash
+odoo-compose venv setup
+```
+
+Result:
+
+- `odoo-project.ini` — unchanged.
+- `odoo-project.override.ini` — unchanged.
+- `workspace/odoo-project.ini` — contains the merged configuration.
+
+#### Shared project and workspace directory
+
+When the project and workspace share the same directory, the merged configuration is saved back to the original `odoo-project.ini`. Set `[workspace] root = .` or omit the workspace root.
+
+```text
+my-project/
+├── odoo-project.ini
+└── odoo-project.override.ini
+```
+
+```bash
+odoo-compose venv setup
+```
+
+Result:
+
+- `odoo-project.ini` — updated with the merged configuration.
+- `odoo-project.override.ini` — unchanged.
 
 ### Built-in path variables
 
