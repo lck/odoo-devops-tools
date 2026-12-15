@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.29.4 (2026-12-15)
+
+### Changed
+
+- Enhance workspace inspection output.
+
 ## 1.29.3 (2026-12-15)
 
 ### Added
