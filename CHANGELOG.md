@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Optimize workspace bundle creation.
+
 ## 1.29.4 (2026-12-15)
 
 ### Changed

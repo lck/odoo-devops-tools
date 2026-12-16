@@ -3849,12 +3849,60 @@ def _resolve_bundle_symlink(path: Path, source_root: Path, label: str) -> Path:
     return resolved
 
 
-def _copy_tree_for_bundle(source: Path, destination: Path, label: str) -> None:
+def _write_bundle_file(archive: zipfile.ZipFile, source: Path, arcname: str) -> dict[str, Any]:
+    # ZIP member names are POSIX paths, not native filesystem paths.
+    # ZipInfo.from_file normalizes arcname using Windows path separators.
+    source_stat = source.stat()
+    info = zipfile.ZipInfo(arcname, time.localtime(source_stat.st_mtime)[:6])
+    info.external_attr = (source_stat.st_mode & 0xFFFF) << 16
+    info.file_size = source_stat.st_size
+    _validate_bundle_member(info)
+    info.compress_type = archive.compression
+    # ZipInfo.compress_level became public in Python 3.13; the older
+    # attribute also works on all supported Python versions.
+    info._compresslevel = archive.compresslevel
+    digest = hashlib.sha256()
+    size = 0
+    with source.open("rb") as src, archive.open(info, "w") as dst:
+        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+            dst.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+    return {
+        "path": arcname,
+        "size": size,
+        "sha256": digest.hexdigest(),
+        "mode": stat.S_IMODE(info.external_attr >> 16),
+    }
+
+
+def _write_bundle_text(archive: zipfile.ZipFile, arcname: str, text: str) -> dict[str, Any]:
+    # Match the encoding, newline translation and private mode of the
+    # generated text files in the former staging directory.
+    data = text.replace("\n", os.linesep).encode("utf-8")
+    mode = 0o666 if sys.platform.startswith("win") else 0o600
+    info = zipfile.ZipInfo(arcname, time.localtime()[:6])
+    info.external_attr = (stat.S_IFREG | mode) << 16
+    _validate_bundle_member(info)
+    archive.writestr(info, data, compress_type=archive.compression, compresslevel=archive.compresslevel)
+    return {"path": arcname, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "mode": mode}
+
+
+def _write_bundle_directory(archive: zipfile.ZipFile, arcname: str) -> None:
+    info = zipfile.ZipInfo(arcname + "/", time.localtime()[:6])
+    info.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+    _validate_bundle_member(info)
+    archive.writestr(info, b"")
+
+
+def _write_bundle_tree(
+        archive: zipfile.ZipFile, source: Path, destination: PurePosixPath,
+        label: str, files: list[dict[str, Any]],
+) -> None:
     source = _validate_existing_dir(source, label)
     source_root = source.resolve()
-    destination.mkdir(parents=True, exist_ok=True)
 
-    def copy_directory(current: Path, target_dir: Path, active_directories: set[Path]) -> None:
+    def write_directory(current: Path, target_dir: PurePosixPath, active_directories: set[Path]) -> None:
         try:
             resolved_current = current.resolve(strict=True)
         except (OSError, RuntimeError) as e:
@@ -3872,7 +3920,7 @@ def _copy_tree_for_bundle(source: Path, destination: Path, label: str) -> None:
         if not resolved_current.is_dir():
             raise Exception(f"Expected a directory in {label}: {current}")
 
-        target_dir.mkdir(parents=True, exist_ok=True)
+        _write_bundle_directory(archive, target_dir.as_posix())
         next_active = {*active_directories, resolved_current}
 
         try:
@@ -3888,26 +3936,22 @@ def _copy_tree_for_bundle(source: Path, destination: Path, label: str) -> None:
             if entry.is_symlink():
                 resolved_entry = _resolve_bundle_symlink(entry, source_root, label)
                 if resolved_entry.is_dir():
-                    # Store a real directory tree in the bundle rather than a
-                    # symlink. This supports common OCA setup/odoo/addons links
-                    # and keeps the resulting ZIP portable across platforms.
-                    copy_directory(resolved_entry, target, next_active)
+                    # Store real directories and files rather than symlinks.
+                    write_directory(resolved_entry, target, next_active)
                 elif resolved_entry.is_file():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(resolved_entry, target)
+                    files.append(_write_bundle_file(archive, resolved_entry, target.as_posix()))
                 else:
                     raise Exception(f"Unsupported symlink target in {label}: {entry} -> {resolved_entry}")
                 continue
 
             if entry.is_dir():
-                copy_directory(entry, target, next_active)
+                write_directory(entry, target, next_active)
             elif entry.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(entry, target)
+                files.append(_write_bundle_file(archive, entry, target.as_posix()))
             else:
                 raise Exception(f"Unsupported non-regular file in {label}: {entry}")
 
-    copy_directory(source_root, destination, set())
+    write_directory(source_root, destination, set())
 
 
 def _git_snapshot(path: Path, label: str, allow_dirty: bool) -> dict[str, Any]:
@@ -4015,23 +4059,6 @@ def _source_manifest_entry(
     }
 
 
-def _bundle_file_manifest(staging_root: Path) -> list[dict[str, Any]]:
-    files: list[dict[str, Any]] = []
-    for path in sorted(staging_root.rglob("*"), key=lambda item: item.as_posix()):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(staging_root).as_posix()
-        if relative == _BUNDLE_MANIFEST_NAME:
-            continue
-        files.append({
-            "path": relative,
-            "size": path.stat().st_size,
-            "sha256": _sha256_file(path),
-            "mode": stat.S_IMODE(path.stat().st_mode),
-        })
-    return files
-
-
 def create_workspace_bundle(
         *,
         layout: Layout,
@@ -4096,30 +4123,36 @@ def create_workspace_bundle(
     if temporary_output.exists():
         temporary_output.unlink()
 
+    started = time.monotonic()
+    _logger.info("Creating portable workspace bundle: %s", output_path)
     try:
-        with tempfile.TemporaryDirectory(prefix="odt-env-bundle-") as temp_dir:
-            staging_root = Path(temp_dir)
-            _write_text_file(
-                staging_root / _DEFAULT_PROJECT_INI_NAME,
+        with zipfile.ZipFile(
+                temporary_output,
+                mode="w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=1,
+        ) as archive:
+            files = [_write_bundle_text(
+                archive, _DEFAULT_PROJECT_INI_NAME,
                 _portable_project_ini(
                     ini_path,
                     cfg,
                     vars_overrides=vars_overrides,
                     ini_overrides=ini_overrides,
                 ),
-                private=True,
-            )
-            _copy_tree_for_bundle(odoo_source, staging_root / "odoo", "Odoo source")
+            )]
+            _logger.info("Packing Odoo source: %s", odoo_source)
+            _write_bundle_tree(archive, odoo_source, PurePosixPath("odoo"), "Odoo source", files)
+            _write_bundle_directory(archive, "odoo-addons")
             for addon_name, source in addon_sources.items():
-                _copy_tree_for_bundle(
-                    source,
-                    staging_root / "odoo-addons" / addon_name,
-                    f"addon [{addon_name}]",
+                _logger.info("Packing addon [%s]: %s", addon_name, source)
+                _write_bundle_tree(
+                    archive, source, PurePosixPath("odoo-addons") / addon_name,
+                    f"addon [{addon_name}]", files,
                 )
-            (staging_root / "odoo-addons").mkdir(parents=True, exist_ok=True)
-            _copy_tree_for_bundle(wheelhouse, staging_root / "wheelhouse", "wheelhouse")
+            _logger.info("Packing wheelhouse: %s", wheelhouse)
+            _write_bundle_tree(archive, wheelhouse, PurePosixPath("wheelhouse"), "wheelhouse", files)
 
-            files = _bundle_file_manifest(staging_root)
             manifest = {
                 "format": _BUNDLE_FORMAT,
                 "format_version": _BUNDLE_FORMAT_VERSION,
@@ -4157,26 +4190,10 @@ def create_workspace_bundle(
                         for addon_name, source in addon_sources.items()
                     },
                 },
-                "files": files,
+                "files": sorted(files, key=lambda item: item["path"]),
             }
-            _write_text_file(
-                staging_root / _BUNDLE_MANIFEST_NAME,
-                json.dumps(manifest, indent=2, sort_keys=False) + "\n",
-                private=True,
-            )
-
-            with zipfile.ZipFile(
-                    temporary_output,
-                    mode="w",
-                    compression=zipfile.ZIP_DEFLATED,
-                    compresslevel=6,
-            ) as archive:
-                for path in sorted(staging_root.rglob("*"), key=lambda item: item.as_posix()):
-                    arcname = path.relative_to(staging_root).as_posix()
-                    if path.is_dir():
-                        arcname = f"{arcname}/"
-                    _validate_bundle_member(zipfile.ZipInfo(arcname))
-                    archive.write(path, arcname)
+            _logger.info("Writing workspace bundle manifest: %d files", len(files))
+            _write_bundle_text(archive, _BUNDLE_MANIFEST_NAME, json.dumps(manifest, indent=2, sort_keys=False) + "\n")
 
         os.replace(temporary_output, output_path)
     except Exception:
@@ -4186,7 +4203,7 @@ def create_workspace_bundle(
             pass
         raise
 
-    _logger.info("Created portable workspace bundle: %s", output_path)
+    _logger.info("Created portable workspace bundle: %s (%.1f s)", output_path, time.monotonic() - started)
     return output_path
 
 
@@ -4377,15 +4394,22 @@ def extract_workspace_bundle(bundle_path: Path, root: Path) -> tuple[Path, dict[
         raise Exception(f"Workspace bundle not found: {bundle_path}")
 
     _ensure_empty_bundle_root(root)
+    started = time.monotonic()
+    _logger.info("Importing workspace bundle: %s -> %s", bundle_path, root)
     moved: list[Path] = []
     try:
         with tempfile.TemporaryDirectory(prefix=".odt-env-import-", dir=str(root.parent)) as temp_dir:
             staging_root = Path(temp_dir)
             with zipfile.ZipFile(bundle_path, "r") as archive:
+                _logger.info("Reading and validating workspace bundle manifest: %s", bundle_path)
                 manifest = _read_bundle_manifest(archive)
                 _validate_bundle_manifest(manifest)
+                _logger.info("Extracting workspace bundle: %d archive entries", len(archive.infolist()))
                 _extract_bundle_to_staging(archive, staging_root)
+            _logger.info("Verifying workspace bundle contents and SHA-256 checksums")
             _verify_extracted_bundle(staging_root, manifest)
+
+            _logger.info("Moving verified bundle contents into workspace: %s", root)
 
             for name in sorted(_BUNDLE_ALLOWED_TOP_LEVEL - {_BUNDLE_MANIFEST_NAME}):
                 source = staging_root / name
@@ -4396,6 +4420,7 @@ def extract_workspace_bundle(bundle_path: Path, root: Path) -> tuple[Path, dict[
                 moved.append(destination)
 
             imported_manifest = root / ".odt-env" / "imported-bundle-manifest.json"
+            _logger.info("Saving imported workspace bundle manifest: %s", imported_manifest)
             _write_text_file(
                 imported_manifest,
                 json.dumps(manifest, indent=2, sort_keys=False) + "\n",
@@ -4415,7 +4440,7 @@ def extract_workspace_bundle(bundle_path: Path, root: Path) -> tuple[Path, dict[
         raise
 
     ini_path = root / _DEFAULT_PROJECT_INI_NAME
-    _logger.info("Imported workspace bundle: %s -> %s", bundle_path, root)
+    _logger.info("Imported workspace bundle: %s -> %s (%.1f s)", bundle_path, root, time.monotonic() - started)
     return ini_path, manifest
 
 
@@ -9018,12 +9043,15 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         if not bundle_path.is_absolute():
             bundle_path = Path.cwd() / bundle_path
 
+        started = time.monotonic()
+        _logger.info("Restoring workspace bundle: %s -> %s", bundle_path, bundle_root)
         try:
             ini_path, _bundle_manifest = extract_workspace_bundle(bundle_path, bundle_root)
             if vars_overrides or ini_overrides:
                 _save_workspace_ini(
                     ini_path, ini_path, vars_overrides, ini_overrides,
                 )
+            _logger.info("Recreating workspace environment from bundled wheelhouse: %s", bundle_root)
             sync_project(
                 ini_path,
                 sync_odoo=False,
@@ -9055,6 +9083,8 @@ def _run_setup_cli(target: str, argv: list[str], prog: str, original_argv: list[
         except Exception as e:
             _logger.error('%s', e)
             raise SystemExit(1)
+        _logger.info("Restored workspace bundle: %s -> %s (%.1f s)",
+                     bundle_path, bundle_root, time.monotonic() - started)
         return
 
     (ini_path, root_override, source_ini_layers, project_ini_status,

@@ -88,7 +88,7 @@ def test_portable_bundle(integration_stack):
             "python3", "-m", "tests.test_bundle")
 
 
-def test_bundle_preserves_subdirectory_and_source_root(tmp_path):
+def test_bundle_preserves_subdirectory_and_source_root(tmp_path, caplog):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = create_repo(workspace / "odoo-addons/company")
@@ -99,13 +99,45 @@ def test_bundle_preserves_subdirectory_and_source_root(tmp_path):
     cfg = odt.load_project_config(ini, log_resolved=False)
     layout = odt.Layout.from_root(workspace)
     layout.odoo_dir.mkdir()
-    (layout.odoo_dir / "odoo-bin").touch()
+    odoo_bin = layout.odoo_dir / "odoo-bin"
+    odoo_bin.write_bytes(b"#!/usr/bin/env python3\n" + b"# source\n" * 150000)
+    odoo_bin.chmod(0o755)
+    (layout.odoo_dir / "empty").mkdir()
+    (layout.odoo_dir / "__pycache__").mkdir()
+    (layout.odoo_dir / "__pycache__/ignored.pyc").touch()
     layout.wheelhouse_dir.mkdir()
     (layout.wheelhouse_dir / "all-requirements.lock.txt").touch()
+    wheel = layout.wheelhouse_dir / "example-1-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as zipped_wheel:
+        zipped_wheel.writestr("example.py", "# example\n")
     archive = odt.create_workspace_bundle(layout=layout, cfg=cfg, ini_path=ini,
         output_path=tmp_path / "bundle.zip", vars_overrides=None, ini_overrides=None, allow_dirty=False)
+    with zipfile.ZipFile(archive) as zipped:
+        assert zipped.namelist()[-1] == "manifest.json"
+        assert all("\\" not in info.orig_filename for info in zipped.infolist())
+        assert zipped.testzip() is None
+        assert all(info.compress_type == zipfile.ZIP_DEFLATED
+                   for info in zipped.infolist() if not info.is_dir())
+        assert not any("__pycache__" in name or ".git/" in name for name in zipped.namelist())
+        assert "odoo/empty/" in zipped.namelist()
     imported = tmp_path / "imported"
-    imported_ini, _ = odt.extract_workspace_bundle(archive, imported)
+    with caplog.at_level("INFO", logger="odoo-compose"):
+        imported_ini, manifest = odt.extract_workspace_bundle(archive, imported)
+    messages = [record.getMessage() for record in caplog.records]
+    phases = ("Importing workspace bundle:", "Reading and validating workspace bundle manifest:",
+              "Extracting workspace bundle:", "Verifying workspace bundle contents and SHA-256 checksums",
+              "Moving verified bundle contents into workspace:", "Saving imported workspace bundle manifest:",
+              "Imported workspace bundle:")
+    positions = [next(i for i, message in enumerate(messages) if message.startswith(phase)) for phase in phases]
+    assert positions == sorted(positions)
+    assert (imported / "odoo/odoo-bin").read_bytes() == odoo_bin.read_bytes()
+    assert (imported / "odoo/empty").is_dir()
+    assert (imported / "wheelhouse" / wheel.name).read_bytes() == wheel.read_bytes()
+    entries = {item["path"]: item for item in manifest["files"]}
+    assert entries["odoo/odoo-bin"]["mode"] == stat.S_IMODE(odoo_bin.stat().st_mode)
+    if odt.sys.platform != "win32":
+        assert stat.S_IMODE((imported / "odoo/odoo-bin").stat().st_mode) == 0o755
+        assert stat.S_IMODE(imported_ini.stat().st_mode) == 0o600
     imported_cfg = odt.load_project_config(imported_ini, log_resolved=False)
     spec = imported_cfg.addons["company"]
     assert spec.path == "odoo-addons/company/src/addons"
@@ -126,6 +158,49 @@ def test_bundle_preserves_subdirectory_and_source_root(tmp_path):
     conf = configparser.ConfigParser()
     conf.read(imported / "odoo-configs/odoo-server.conf", encoding="utf-8")
     assert str(modules) in conf.get("options", "addons_path").split(",")
+
+
+def test_bundle_symlinks_and_atomic_output(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    ini = workspace / "odoo-project.ini"
+    ini.write_text("[odoo]\nversion = 19.0\n", encoding="utf-8")
+    cfg = odt.load_project_config(ini, log_resolved=False)
+    layout = odt.Layout.from_root(workspace)
+    layout.odoo_dir.mkdir()
+    (layout.odoo_dir / "odoo-bin").write_bytes(b"odoo")
+    directory = layout.odoo_dir / "modules"
+    directory.mkdir()
+    (directory / "file.txt").write_bytes(b"module")
+    try:
+        (layout.odoo_dir / "file-link").symlink_to(directory / "file.txt")
+        (layout.odoo_dir / "dir-link").symlink_to(directory, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks unavailable")
+    layout.wheelhouse_dir.mkdir()
+    (layout.wheelhouse_dir / "all-requirements.lock.txt").touch()
+    output = tmp_path / "bundle.zip"
+    kwargs = dict(layout=layout, cfg=cfg, ini_path=ini, output_path=output,
+                  vars_overrides=None, ini_overrides=None, allow_dirty=False)
+    odt.create_workspace_bundle(**kwargs)
+    imported = tmp_path / "imported"
+    odt.extract_workspace_bundle(output, imported)
+    for relative in ("file-link", "dir-link/file.txt"):
+        path = imported / "odoo" / relative
+        assert path.read_bytes() == b"module"
+        assert not path.is_symlink()
+    assert not (imported / "odoo/dir-link").is_symlink()
+    assert (imported / "odoo-addons").is_dir()
+    original = output.read_bytes()
+    bad_link = layout.odoo_dir / "bad-link"
+    for target, error in ((tmp_path, "outside its source tree"),
+                          (layout.odoo_dir, "cyclic directory symlink")):
+        bad_link.symlink_to(target, target_is_directory=True)
+        with pytest.raises(Exception, match=error):
+            odt.create_workspace_bundle(**kwargs)
+        bad_link.unlink()
+        assert output.read_bytes() == original
+        assert not list(tmp_path.glob(".bundle.zip.*.tmp"))
 
 
 @pytest.mark.parametrize("name, error", [
@@ -245,7 +320,11 @@ def test_bundle_member_and_checksum(tmp_path):
     (tmp_path / "odoo-project.ini").write_text("[odoo]\nversion = 19.0\n", encoding="utf-8")
     lock = tmp_path / "wheelhouse" / "all-requirements.lock.txt"
     lock.write_bytes(b"package==1\n")
-    manifest = {"files": odt._bundle_file_manifest(tmp_path)}
+    manifest = {"files": [
+        {"path": path.relative_to(tmp_path).as_posix(), "size": path.stat().st_size,
+         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for path in (tmp_path / "odoo-project.ini", lock)
+    ]}
     odt._verify_extracted_bundle(tmp_path, manifest)
     lock.write_bytes(b"package==2\n")
     with pytest.raises(Exception, match="checksum failed"):
